@@ -110,13 +110,19 @@ spec:
         agent-hash: '${HASH}'
     spec:
       containers:
-      - args:
+      - name: webui
+        image: ghcr.io/nesquena/hermes-webui:latest
+        imagePullPolicy: Always
+        args:
           - |
             set -e
             echo "=== Hermes WebUI starting ==="
-            echo "Agent source:"
-            ls -la /home/hermeswebui/.hermes/hermes-agent/ 2>/dev/null | head -20 || echo "NOT FOUND"
-            echo "Starting..."
+            echo "=== Hiding pyproject.toml to skip build ==="
+            if [ -f /home/hermeswebui/.hermes/hermes-agent/pyproject.toml ]; then
+              mv /home/hermeswebui/.hermes/hermes-agent/pyproject.toml /home/hermeswebui/.hermes/hermes-agent/pyproject.toml.bak
+              echo "  pyproject.toml renamed to pyproject.toml.bak"
+            fi
+            echo "=== Running hermeswebui_init.bash (build skipped) ==="
             exec /hermeswebui_init.bash
         command:
         - /bin/bash

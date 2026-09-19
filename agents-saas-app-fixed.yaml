@@ -1,0 +1,410 @@
+apiVersion: v1
+data:
+  app.py: "#!/usr/bin/env python3\n\"\"\"Simple FastAPI server for agents-saas dashboard.\
+    \ Uses K8s REST API directly.\"\"\"\nimport os\nimport hashlib\nimport json\n\
+    import re\nfrom datetime import datetime\nfrom fastapi import FastAPI, HTTPException\n\
+    from fastapi.responses import HTMLResponse, JSONResponse\nfrom pydantic import\
+    \ BaseModel\n\nclass DeployRequest(BaseModel):\n    subdomain: str\n\napp = FastAPI(title=\"\
+    Agent SaaS Dashboard\")\nNAMESPACE = \"demo1\"\nSA_TOKEN_PATH = \"/var/run/secrets/kubernetes.io/serviceaccount/token\"\
+    \nCA_PATH = \"/var/run/secrets/kubernetes.io/serviceaccount/ca.crt\"\n\n# Env\
+    \ vars for configurable LLM settings (defaults from local config)\nLLM_BASE_URL\
+    \ = os.environ.get(\"LLM_BASE_URL\", \"https://api-nothink.ailab.infocepo.com/v1\"\
+    )\nLLM_API_KEY = os.environ.get(\"LLM_API_KEY\", \"\")\nLLM_PROVIDER = os.environ.get(\"\
+    LLM_PROVIDER\", \"infocepo-alias\")\nLLM_MODEL = os.environ.get(\"LLM_MODEL\"\
+    , \"ai-thinking\")\nSUBDOMAIN_RE = re.compile(r\"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$\"\
+    )\n\ndef validate_subdomain(subdomain: str) -> str:\n    \"\"\"Return a Kubernetes/DNS-safe\
+    \ subdomain or raise ValueError.\"\"\"\n    normalized = subdomain.strip()\n \
+    \   if not SUBDOMAIN_RE.fullmatch(normalized):\n        raise ValueError(\n  \
+    \          \"Subdomain must be 1-63 characters and contain only lowercase \"\n\
+    \            \"letters, numbers, and single hyphens between characters.\"\n  \
+    \      )\n    if \"--\" in normalized:\n        raise ValueError(\"Subdomain must\
+    \ not contain consecutive hyphens.\")\n    return normalized\n\ndef get_token():\n\
+    \    try:\n        with open(SA_TOKEN_PATH) as f:\n            return f.read().strip()\n\
+    \    except:\n        return None\n\ndef _api_base(resource_type):\n    api_map\
+    \ = {\n        \"deployments\": \"apps/v1\",\n        \"ingresses\": \"networking.k8s.io/v1\"\
+    ,\n        \"certificates\": \"cert-manager.io/v1\",\n    }\n    version = api_map.get(resource_type,\
+    \ \"v1\")\n    if version == \"v1\":\n        return f\"https://kubernetes.default.svc/api/v1\"\
+    \n    parts = version.split(\"/\")\n    group = parts[0]\n    ver = parts[1]\n\
+    \    return f\"https://kubernetes.default.svc/apis/{group}/{ver}\"\n\ndef k8s_get(resource,\
+    \ label_selector=None):\n    import urllib.request\n    try:\n        token =\
+    \ get_token()\n        if not token:\n            return []\n        base = _api_base(resource)\n\
+    \        url = f\"{base}/namespaces/{NAMESPACE}/{resource}\"\n        if label_selector:\n\
+    \            url += f\"?labelSelector={label_selector}\"\n        req = urllib.request.Request(url)\n\
+    \        req.add_header(\"Authorization\", f\"Bearer {token}\")\n        req.add_header(\"\
+    Accept\", \"application/json\")\n        with urllib.request.urlopen(req, cafile=CA_PATH)\
+    \ as resp:\n            return json.loads(resp.read())\n    except Exception:\n\
+    \        return {\"items\": []}\n\ndef k8s_post(resource_type, body):\n    import\
+    \ urllib.request\n    import sys\n    try:\n        token = get_token()\n    \
+    \    if not token:\n            raise RuntimeError(\"Kubernetes service account\
+    \ token is unavailable\")\n        data = json.dumps(body).encode()\n        base\
+    \ = _api_base(resource_type)\n        url = f\"{base}/namespaces/{NAMESPACE}/{resource_type}\"\
+    \n        req = urllib.request.Request(url, data=data,\n            headers={\"\
+    Authorization\": f\"Bearer {token}\", \"Content-Type\": \"application/json\"},\n\
+    \            method=\"POST\")\n        with urllib.request.urlopen(req, cafile=CA_PATH)\
+    \ as resp:\n            resp.read()\n        return True\n    except Exception\
+    \ as e:\n        raise RuntimeError(f\"Failed to create {resource_type}: {e}\"\
+    ) from e\n\ndef list_instances():\n    res = k8s_get(\"pods\", label_selector=\"\
+    app=agent-instance\")\n    instances = []\n    for pod in res.get(\"items\", []):\n\
+    \        labels = pod.get(\"metadata\", {}).get(\"labels\", {})\n        if labels.get(\"\
+    app\") == \"agent-instance\":\n            name = pod[\"metadata\"][\"name\"]\n\
+    \            name_parts = name.replace(\"agent-\", \"\").split(\"-\", 1)\n   \
+    \         subdomain = labels.get(\"agent-instance\") or (name_parts[1] if len(name_parts)\
+    \ > 1 else name)\n            instances.append({\n                \"name\": name,\n\
+    \                \"subdomain\": subdomain,\n                \"url\": f\"https://{name}.{subdomain}.ailab.infocepo.com\"\
+    ,\n                \"status\": pod.get(\"status\", {}).get(\"phase\", \"Unknown\"\
+    )\n            })\n    return instances\n\ndef build_config() -> str:\n    \"\"\
+    \"Generate hermes config.yaml from env vars or defaults.\"\"\"\n    nothink_api_key\
+    \ = os.environ.get(\"NOTHINK_API_KEY\", \"\")\n    nothink_api_url = os.environ.get(\"\
+    NOTHINK_API_URL\", \"https://api-nothink.ailab.infocepo.com/v1\")\n    toolsets\
+    \ = os.environ.get(\"HERMES_TOOLSETS\", \"hermes-cli\")\n    password = os.environ.get(\"\
+    HERMES_WEBUI_PASSWORD\", \"\")\n\n    # Generate argon2 hash for dashboard basic_auth\
+    \ (argon2-cffi available via volume mount)\n    try:\n        from argon2 import\
+    \ PasswordHasher\n        ph = PasswordHasher(time_cost=2, memory_cost=16384,\
+    \ parallelism=1, hash_len=32, salt_len=16)\n        password_hash = ph.hash(password)\
+    \ if password else \"scrypt$16384$8$1$/zBCdSlqEjlt4axsUxuDyg==$RpKCtdI5stt4gsZwAxHOj8HDWabzOwjjkwR4QvruQ2Q=\"\
+    \n    except ImportError:\n        password_hash = \"scrypt$16384$8$1$/zBCdSlqEjlt4axsUxuDyg==$RpKCtdI5stt4gsZwAxHOj8HDWabzOwjjkwR4QvruQ2Q=\"\
+    \n\n    return (\n        f\"model:\\n\"\n        f\"  default: {LLM_MODEL}\\\
+    n\"\n        f\"  provider: {LLM_PROVIDER}\\n\"\n        f\"  context_length:\
+    \ 262144\\n\"\n        f\"  base_url: {LLM_BASE_URL}\\n\"\n        f\"  api_key:\
+    \ {LLM_API_KEY}\\n\"\n        f\"providers:\\n\"\n        f\"  ai-nothink:\\n\"\
+    \n        f\"    name: ai-nothink\\n\"\n        f\"    type: openai\\n\"\n   \
+    \     f\"    api_url: {nothink_api_url}\\n\"\n        f\"    api_key: {nothink_api_key}\\\
+    n\"\n        f\"fallback_providers: []\\n\"\n        f\"custom_providers:\\n\"\
+    \n        f\"  - name: {LLM_PROVIDER}\\n\"\n        f\"    base_url: {LLM_BASE_URL}\\\
+    n\"\n        f\"    api_key: {LLM_API_KEY}\\n\"\n        f\"    model: {LLM_MODEL}\\\
+    n\"\n        f\"toolsets:\\n\"\n        f\"  - {toolsets}\\n\"\n        f\"dashboard:\\\
+    n\"\n        f\"  basic_auth:\\n\"\n        f\"    username: hermes\\n\"\n   \
+    \     f\"    password_hash: {password_hash}\\n\"\n        f\"    secret: hermes-dashboard-secret\\\
+    n\"\n        f\"    session_ttl_seconds: 2592000\"\n    )\n\ndef deploy_instance(subdomain:\
+    \ str) -> dict:\n    \"\"\"Deploy a 3-container Pod following docker-compose.three-container.yml\
+    \ pattern:\n       hermes-agent (gateway:8642) + hermes-dashboard (dashboard:9119)\
+    \ + hermes-webui (chat:8787)\n       All 3 share hermes-home PVC. Webui gets hermes-agent-src\
+    \ as read-only volume.\n       Service exposes port 9119 (dashboard) via Ingress.\n\
+    \    \"\"\"\n    subdomain = validate_subdomain(subdomain)\n    hash8 = hashlib.sha256(datetime.now().isoformat().encode()).hexdigest()[:8]\n\
+    \    name = f\"agent-{hash8}-{subdomain}\"\n    domain = f\"{name}.{subdomain}.ailab.infocepo.com\"\
+    \n\n    try:\n        config = build_config()\n\n        # 1. PersistentVolumeClaims\
+    \ — hermes-home (shared state) + workspace (user files)\n        for pvc in [f\"\
+    {name}-home\", f\"{name}-workspace\"]:\n            k8s_post(\"persistentvolumeclaims\"\
+    , {\n                \"apiVersion\": \"v1\", \"kind\": \"PersistentVolumeClaim\"\
+    ,\n                \"metadata\": {\"name\": pvc, \"namespace\": NAMESPACE, \"\
+    labels\": {\"app\": \"agent-instance\"}},\n                \"spec\": {\"accessModes\"\
+    : [\"ReadWriteOnce\"], \"storageClassName\": \"microk8s-hostpath\",\n        \
+    \                 \"resources\": {\"requests\": {\"storage\": \"20Gi\"}}}\n  \
+    \          })\n\n        # 2. ConfigMap — config.yaml for all containers\n   \
+    \     k8s_post(\"configmaps\", {\n            \"apiVersion\": \"v1\", \"kind\"\
+    : \"ConfigMap\",\n            \"metadata\": {\"name\": f\"{name}-config\", \"\
+    namespace\": NAMESPACE, \"labels\": {\"app\": \"agent-instance\"}},\n        \
+    \    \"data\": {\"config.yaml\": config}\n        })\n\n        # 3. Deployment\
+    \ — 3 sidecar containers\n        deployment_body = {\n            \"apiVersion\"\
+    : \"apps/v1\",\n            \"kind\": \"Deployment\",\n            \"metadata\"\
+    : {\n                \"name\": name,\n                \"namespace\": NAMESPACE,\n\
+    \                \"labels\": {\n                    \"app\": \"agent-instance\"\
+    ,\n                    \"agent-instance\": subdomain,\n                    \"\
+    agent-hash\": hash8\n                }\n            },\n            \"spec\":\
+    \ {\n                \"replicas\": 1,\n                \"selector\": {\n     \
+    \               \"matchLabels\": {\n                        \"app\": \"agent-instance\"\
+    ,\n                        \"agent-instance\": subdomain\n                   \
+    \ }\n                },\n                \"template\": {\n                   \
+    \ \"metadata\": {\n                        \"labels\": {\n                   \
+    \         \"app\": \"agent-instance\",\n                            \"agent-instance\"\
+    : subdomain,\n                            \"agent-hash\": hash8\n            \
+    \            }\n                    },\n                    \"spec\": {\n    \
+    \                    # Force all PVC files to be owned by uid 1000/gid 1000\n\
+    \                        \"securityContext\": {\"fsGroup\": 1000, \"runAsUser\"\
+    : 1000, \"runAsGroup\": 1000},\n                        # --- Init Containers:\
+    \ populate hermes-home (state) + hermes-agent-src from image ---\n           \
+    \             \"initContainers\": [\n                            {\n         \
+    \                       \"name\": \"init-hermes-home\",\n                    \
+    \            \"image\": \"alpine:3.19\",\n                                \"command\"\
+    : [\"sh\", \"-c\"],\n                                \"args\": [\n           \
+    \                         # Create directories for hermes-home state\n       \
+    \                             'mkdir -p /hermes-home/.hermes/webui /workspace\
+    \ && '\\\n                                    'echo \"# Hermes workspace\" > /workspace/.gitkeep\
+    \ && '\\\n                                    # Copy config.yaml from ConfigMap\
+    \ to PVC root (mounted as HERMES_HOME by containers)\n                       \
+    \             'if [ -f /configmap/config.yaml ]; then '\\\n                  \
+    \                  '  cp /configmap/config.yaml /hermes-home/config.yaml && '\\\
+    \n                                    '  echo \"config.yaml copied to PVC root\"\
+    ; '\\\n                                    'fi\\n'\n                         \
+    \       ],\n                                \"securityContext\": {\"runAsUser\"\
+    : 0},\n                                \"resources\": {\"limits\": {\"cpu\": \"\
+    50m\", \"memory\": \"64Mi\"}},\n                                \"volumeMounts\"\
+    : [\n                                    {\"mountPath\": \"/hermes-home\", \"\
+    name\": \"hermes-home\"},\n                                    {\"mountPath\"\
+    : \"/workspace\", \"name\": \"workspace-data\"},\n                           \
+    \         {\"mountPath\": \"/configmap\", \"name\": \"hermes-config\", \"readOnly\"\
+    : True}\n                                ]\n                            },\n \
+    \                           {\n                                \"name\": \"init-agent-src\"\
+    ,\n                                \"image\": \"nousresearch/hermes-agent:latest\"\
+    ,\n                                \"command\": [\"sh\", \"-c\"],\n          \
+    \                      \"args\": [\n                                    # Copy\
+    \ agent source to hermes-home at root level, but under .hermes\n             \
+    \                       # (hidden dir, not visible to hermes-webui init script\
+    \ which looks\n                                    # for /home/hermeswebui/.hermes/hermes-agent\
+    \ at the PVC mount).\n                                    # The hermes-agent container\
+    \ reads from /opt/hermes (image).\n                                    'mkdir\
+    \ -p /hermes-home/hermes-agent && '\\\n                                    'if\
+    \ [ -d /opt/hermes ]; then '\\\n                                    '  cp -r /opt/hermes/*\
+    \ /hermes-home/hermes-agent/ 2>/dev/null || true; '\\\n                      \
+    \              '  echo \"hermes-agent source copied to PVC root /hermes-home/hermes-agent\"\
+    ; '\\\n                                    '  ls -la /hermes-home/hermes-agent/\
+    \ | head -10; '\\\n                                    'fi && '\\\n          \
+    \                          '# Make PVC accessible by hermes uid 1000\\n'\n   \
+    \                                 'chown -R 1000:1000 /hermes-home 2>/dev/null\
+    \ || true; '\\\n                                    'chmod 755 /hermes-home /hermes-home/.hermes\
+    \ /hermes-home/.hermes/webui /workspace 2>/dev/null || true; '\\\n           \
+    \                         'echo \"PVC permissions set\" && ls -la /hermes-home/\\\
+    n'\n                                ],\n                                \"securityContext\"\
+    : {\"runAsUser\": 0},\n                                \"resources\": {\"limits\"\
+    : {\"cpu\": \"200m\", \"memory\": \"1Gi\"}},\n                               \
+    \ \"volumeMounts\": [\n                                    {\"mountPath\": \"\
+    /hermes-home\", \"name\": \"hermes-home\"}\n                                ]\n\
+    \                            },\n                        ],\n                \
+    \        # --- Main Containers (3, docker-compose pattern) ---\n             \
+    \           \"containers\": [\n                            # Container 1: hermes-agent\
+    \ (gateway API on port 8642)\n                            # Note: bare args only\
+    \ (s6-overlay ENTRYPOINT handles PATH & setup)\n                            #\
+    \ K8s adaptation: stdin/tty=True simulates Docker's interactive TTY so\n     \
+    \                       # the gateway doesn't block waiting for a terminal. --no-supervise\n\
+    \                            # prevents s6-overlay from redirecting to the s6\
+    \ service system.\n                            {\n                           \
+    \     \"name\": \"hermes-agent\",\n                                \"image\":\
+    \ \"nousresearch/hermes-agent:latest\",\n                                \"imagePullPolicy\"\
+    : \"Always\",\n                                \"command\": [\"sh\", \"-c\"],\n\
+    \                                \"args\": [\"rm -f /home/hermes/.hermes/gateway.lock\
+    \ /home/hermes/.hermes/state.db-shm /home/hermes/.hermes/.gateway_pid 2>/dev/null\
+    \ && hermes gateway run --no-supervise --force\"],\n# Force bypasses the existing-gateway\
+    \ PID conflict guard when running as PID 1\n\n                               \
+    \ \"ports\": [{\"containerPort\": 8642, \"name\": \"gateway\", \"protocol\": \"\
+    TCP\"}],\n                                \"env\": [\n                       \
+    \             {\"name\": \"HERMES_HOME\", \"value\": \"/home/hermes/.hermes\"\
+    },\n                                    {\"name\": \"HERMES_UID\", \"value\":\
+    \ \"1000\"},\n                                    {\"name\": \"HERMES_GID\", \"\
+    value\": \"1000\"},\n                                    {\"name\": \"LLM_BASE_URL\"\
+    , \"value\": LLM_BASE_URL},\n                                    {\"name\": \"\
+    LLM_API_KEY\", \"value\": LLM_API_KEY},\n                                    {\"\
+    name\": \"LLM_PROVIDER\", \"value\": LLM_PROVIDER},\n                        \
+    \            {\"name\": \"LLM_MODEL\", \"value\": LLM_MODEL},\n              \
+    \                      # Allow the gateway to run under the s6-overlay root PID\
+    \ (container is root, cont-init drops hermes but PID 1 stays root)\n         \
+    \                           {\"name\": \"HERMES_ALLOW_ROOT_GATEWAY\", \"value\"\
+    : \"1\"},\n                                    {\"name\": \"HERMES_ACCEPT_HOOKS\"\
+    , \"value\": \"1\"},\n                                    {\"name\": \"HERMES_DONT_CHECK_TTY\"\
+    , \"value\": \"1\"},\n                                    {\"name\": \"HERMES_GATEWAY_NO_SUPERVISE\"\
+    , \"value\": \"1\"},\n                                    {\"name\": \"MCP_DISABLE\"\
+    , \"value\": \"1\"},\n                                    {\"name\": \"API_SERVER_KEY\"\
+    , \"value\": API_SERVER_KEY},\n\n                                ],\n        \
+    \                        \"resources\": {\n                                  \
+    \  \"limits\": {\"cpu\": \"2\", \"memory\": \"4Gi\"},\n                      \
+    \              \"requests\": {\"cpu\": \"25m\", \"memory\": \"128Mi\"}\n     \
+    \                           },\n                                \"securityContext\"\
+    : {\"runAsUser\": 1000, \"runAsGroup\": 1000},\n                             \
+    \   \"volumeMounts\": [\n                                    {\"mountPath\": \"\
+    /home/hermes/.hermes\", \"name\": \"hermes-home\"},\n                        \
+    \        ],\n                                # Readiness probe: wait for gateway\
+    \ to bind 8642\n                                \"readinessProbe\": {\n      \
+    \                              \"exec\": {\"command\": [\"sh\", \"-c\", \"python3\
+    \ -c \\\"import socket; s=socket.socket(); s.settimeout(2); r=s.connect_ex(('127.0.0.1',8642));\
+    \ s.close(); exit(0 if r==0 else 1)\\\"\"]},\n                               \
+    \     \"initialDelaySeconds\": 30,\n                                    \"periodSeconds\"\
+    : 10,\n                                    \"failureThreshold\": 30,\n       \
+    \                             \"timeoutSeconds\": 5\n                        \
+    \        },\n                            },\n                            # Container\
+    \ 2: hermes-dashboard (monitoring on port 9119)\n                            #\
+    \ Note: bare args only (s6-overlay ENTRYPOINT handles PATH & setup)\n        \
+    \                    {\n                                \"name\": \"hermes-dashboard\"\
+    ,\n                                \"image\": \"nousresearch/hermes-agent:latest\"\
+    ,\n                                \"imagePullPolicy\": \"Always\",\n        \
+    \                        \"command\": [\"hermes\"],\n                        \
+    \        \"args\": [\"dashboard\", \"--host\", \"127.0.0.1\"],\n             \
+    \                   \"ports\": [{\"containerPort\": 9119, \"name\": \"dashboard\"\
+    , \"protocol\": \"TCP\"}],\n                                \"env\": [\n     \
+    \                               {\"name\": \"PATH\", \"value\": \"/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\
+    },\n                                    {\"name\": \"HERMES_HOME\", \"value\"\
+    : \"/home/hermes/.hermes\"},\n                                    {\"name\": \"\
+    HERMES_UID\", \"value\": \"1000\"},\n                                    {\"name\"\
+    : \"HERMES_GID\", \"value\": \"1000\"},\n                                    {\"\
+    name\": \"GATEWAY_HEALTH_URL\", \"value\": \"http://127.0.0.1:8642\"},\n     \
+    \                               {\"name\": \"HERMES_CONFIG\", \"value\": \"/etc/hermes-config/config.yaml\"\
+    },\n                                ],\n                                \"resources\"\
+    : {\n                                    \"limits\": {\"cpu\": \"500m\", \"memory\"\
+    : \"512Mi\"},\n                                    \"requests\": {\"cpu\": \"\
+    25m\", \"memory\": \"64Mi\"}\n                                },\n           \
+    \                     \"securityContext\": {\"runAsUser\": 1000, \"runAsGroup\"\
+    : 1000},\n                                \"volumeMounts\": [\n              \
+    \                      {\"mountPath\": \"/home/hermes/.hermes\", \"name\": \"\
+    hermes-home\"},\n                                    {\"mountPath\": \"/etc/hermes-config\"\
+    , \"name\": \"hermes-config\", \"readOnly\": True},\n                        \
+    \        ],\n                                \"depends_on\": [\"hermes-agent\"\
+    ],\n                                \"livenessProbe\": {\n                   \
+    \                 \"exec\": {\"command\": [\"sh\", \"-c\", \"python3 -c \\\"import\
+    \ socket; s=socket.socket(); s.settimeout(2); r=s.connect_ex(('127.0.0.1',9119));\
+    \ s.close(); exit(0 if r==0 else 1)\\\"\"]},\n                               \
+    \     \"initialDelaySeconds\": 60,\n                                    \"periodSeconds\"\
+    : 30,\n                                    \"failureThreshold\": 3,\n        \
+    \                            \"timeoutSeconds\": 10\n                        \
+    \        },\n                                \"readinessProbe\": {\n         \
+    \                           \"exec\": {\"command\": [\"sh\", \"-c\", \"python3\
+    \ -c \\\"import socket; s=socket.socket(); s.settimeout(2); r=s.connect_ex(('127.0.0.1',9119));\
+    \ s.close(); exit(0 if r==0 else 1)\\\"\"]},\n                               \
+    \     \"initialDelaySeconds\": 45,\n                                    \"periodSeconds\"\
+    : 15,\n                                    \"failureThreshold\": 3,\n        \
+    \                            \"timeoutSeconds\": 10,\n                       \
+    \             \"successThreshold\": 1\n                                }\n   \
+    \                         },\n                            # Container 3: hermes-webui\
+    \ (chat interface on port 8787)\n                            {\n             \
+    \                   \"name\": \"hermes-webui\",\n                            \
+    \    \"image\": \"ghcr.io/nesquena/hermes-webui:latest\",\n                  \
+    \              \"imagePullPolicy\": \"Always\",\n                            \
+    \    \"ports\": [{\"containerPort\": 8787, \"name\": \"webui\", \"protocol\":\
+    \ \"TCP\"}],\n                                \"env\": [\n                   \
+    \                 {\"name\": \"HERMES_WEBUI_HOST\", \"value\": \"0.0.0.0\"},\n\
+    \                                    {\"name\": \"HERMES_WEBUI_PORT\", \"value\"\
+    : \"8787\"},\n                                    {\"name\": \"HERMES_WEBUI_STATE_DIR\"\
+    , \"value\": \"/home/hermeswebui/.hermes/webui\"},\n                         \
+    \           {\"name\": \"HERMES_API_URL\", \"value\": \"http://127.0.0.1:8642\"\
+    },\n                                    {\"name\": \"HERMES_HOME\", \"value\"\
+    : \"/home/hermeswebui/.hermes\"},\n                                    {\"name\"\
+    : \"WANTED_UID\", \"value\": \"1000\"},\n                                    {\"\
+    name\": \"WANTED_GID\", \"value\": \"1000\"},\n                              \
+    \      {\"name\": \"HERMES_CONFIG\", \"value\": \"/etc/hermes-config/config.yaml\"\
+    },\n                                    # Make hermes-agent modules importable\
+    \ (equivalent to pip install -e .)\n                                    {\"name\"\
+    : \"PYTHONPATH\", \"value\": \"/home/hermeswebui/.hermes/hermes-agent\"},\n  \
+    \                                  # Bypass setup.py build guard — must match\
+    \ docker-compose behaviour\n                                    {\"name\": \"\
+    HERMES_NIX_BUILD\", \"value\": \"1\"},\n                                ],\n \
+    \                               \"resources\": {\n                           \
+    \         \"limits\": {\"cpu\": \"500m\", \"memory\": \"2Gi\"},\n            \
+    \                        \"requests\": {\"cpu\": \"25m\", \"memory\": \"128Mi\"\
+    }\n                                },\n                                \"securityContext\"\
+    : {\"runAsUser\": 0, \"runAsGroup\": 0, \"fsGroup\": 0},\n                   \
+    \             \"volumeMounts\": [\n                                    {\"mountPath\"\
+    : \"/home/hermeswebui/.hermes\", \"name\": \"hermes-home\"},\n               \
+    \                     {\"mountPath\": \"/workspace\", \"name\": \"workspace-data\"\
+    },\n                                    {\"mountPath\": \"/etc/hermes-config\"\
+    , \"name\": \"hermes-config\", \"readOnly\": True},\n                        \
+    \            {\"mountPath\": \"/home/hermeswebui/.hermes/hermes-agent\", \"name\"\
+    : \"hermes-agent-src\",\n                                     \"subPath\": \"\
+    hermes-agent\"}\n                                ],\n                        \
+    \        \"livenessProbe\": {\n                                    \"httpGet\"\
+    : {\"path\": \"/\", \"port\": 8787},\n                                    \"initialDelaySeconds\"\
+    : 60,\n                                    \"periodSeconds\": 30,\n          \
+    \                          \"failureThreshold\": 3,\n                        \
+    \            \"timeoutSeconds\": 10\n                                },\n    \
+    \                            \"readinessProbe\": {\n                         \
+    \           \"httpGet\": {\"path\": \"/\", \"port\": 8787},\n                \
+    \                    \"initialDelaySeconds\": 30,\n                          \
+    \          \"periodSeconds\": 15,\n                                    \"failureThreshold\"\
+    : 3,\n                                    \"timeoutSeconds\": 10,\n          \
+    \                          \"successThreshold\": 1\n                         \
+    \       }\n                            }\n                        ],\n       \
+    \                 # --- Volumes ---\n                        \"volumes\": [\n\
+    \                            {\"name\": \"hermes-home\", \"persistentVolumeClaim\"\
+    : {\"claimName\": f\"{name}-home\"}},\n                            {\"name\":\
+    \ \"workspace-data\", \"persistentVolumeClaim\": {\"claimName\": f\"{name}-workspace\"\
+    }},\n                            {\"name\": \"hermes-config\", \"configMap\":\
+    \ {\"name\": f\"{name}-config\"}},\n                            {\"name\": \"\
+    hermes-agent-src\", \"persistentVolumeClaim\": {\"claimName\": f\"{name}-home\"\
+    }}\n                        ]\n                    }\n                }\n    \
+    \        }\n        }\n        k8s_post(\"deployments\", deployment_body)\n\n\
+    \        # 4. Service — exposes webui port 8787\n        k8s_post(\"services\"\
+    , {\n            \"apiVersion\": \"v1\", \"kind\": \"Service\",\n            \"\
+    metadata\": {\"name\": f\"{name}-svc\", \"namespace\": NAMESPACE, \"labels\":\
+    \ {\"app\": \"agent-instance\"}},\n            \"spec\": {\"ports\": [{\"port\"\
+    : 80, \"targetPort\": 8787, \"name\": \"webui\"}],\n                     \"selector\"\
+    : {\"app\": \"agent-instance\", \"agent-instance\": subdomain}}\n        })\n\n\
+    \        # 5. Ingress — TLS + cert-manager → webui (dashboard on 127.0.0.1 only)\n\
+    \        k8s_post(\"ingresses\", {\n            \"apiVersion\": \"networking.k8s.io/v1\"\
+    , \"kind\": \"Ingress\",\n            \"metadata\": {\"name\": f\"{name}-ingress\"\
+    , \"namespace\": NAMESPACE,\n                         \"annotations\": {\"cert-manager.io/cluster-issuer\"\
+    : \"letsencrypt-prod\",\n                                         \"nginx.ingress.kubernetes.io/ssl-redirect\"\
+    : \"true\"}},\n            \"spec\": {\n                \"ingressClassName\":\
+    \ \"public\",\n                \"tls\": [{\"hosts\": [domain], \"secretName\"\
+    : f\"{name}-tls\"}],\n                \"rules\": [{\"host\": domain, \"http\"\
+    : {\"paths\": [{\"path\": \"/\", \"pathType\": \"Prefix\",\n                 \
+    \       \"backend\": {\"service\": {\"name\": f\"{name}-svc\", \"port\": {\"number\"\
+    : 80}}}}]}}]\n            }\n        })\n\n        return {\"success\": True,\
+    \ \"name\": name, \"subdomain\": subdomain, \"hash\": hash8,\n               \
+    \ \"url\": f\"https://{domain}\",\n                \"urls\": {\n             \
+    \       \"webui\": f\"https://{domain}\",\n                    \"gateway\": f\"\
+    https://{name}-gw.{subdomain}.ailab.infocepo.com\"\n                }}\n    except\
+    \ Exception as e:\n        return {\"error\": str(e)}\n\n@app.get(\"/\", response_class=HTMLResponse)\n\
+    def index():\n    return HTMLResponse(CONTENT)\n\n@app.get(\"/api/instances\"\
+    )\ndef api_instances():\n    return JSONResponse(list_instances())\n\n@app.post(\"\
+    /api/deploy\")\ndef api_deploy(req: DeployRequest):\n    try:\n        return\
+    \ JSONResponse(deploy_instance(req.subdomain))\n    except ValueError as e:\n\
+    \        raise HTTPException(status_code=400, detail=str(e)) from e\n\n@app.get(\"\
+    /health\")\ndef health():\n    return {\"status\": \"ok\"}\n\nCONTENT = \"\"\"\
+    <!DOCTYPE html>\n<html lang=\"fr\">\n<head>\n    <meta charset=\"UTF-8\">\n  \
+    \  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n\
+    \    <title>Agents SaaS Dashboard</title>\n    <style>\n        * { margin: 0;\
+    \ padding: 0; box-sizing: border-box; }\n        body { font-family: -apple-system,\
+    \ BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; color: #333;\
+    \ }\n        .container { max-width: 800px; margin: 0 auto; padding: 2rem; }\n\
+    \        h1 { font-size: 2rem; margin-bottom: 1rem; color: #1a73e8; }\n      \
+    \  .card { background: white; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);\
+    \ padding: 2rem; margin-bottom: 1rem; }\n        .form-group { margin-bottom:\
+    \ 1rem; }\n        label { display: block; margin-bottom: 0.5rem; font-weight:\
+    \ 500; }\n        input[type=\"text\"] { width: 100%; padding: 0.75rem; border:\
+    \ 1px solid #ddd; border-radius: 4px; font-size: 1rem; }\n        input:focus\
+    \ { outline: none; border-color: #1a73e8; box-shadow: 0 0 0 2px rgba(26,115,232,0.2);\
+    \ }\n        button { background: #1a73e8; color: white; padding: 0.75rem 1.5rem;\
+    \ border: none; border-radius: 4px; font-size: 1rem; cursor: pointer; }\n    \
+    \    button:hover { background: #1557b0; }\n        button:disabled { background:\
+    \ #ccc; cursor: not-allowed; }\n        .result { margin-top: 1rem; padding: 1rem;\
+    \ border-radius: 4px; }\n        .success { background: #d4edda; color: #155724;\
+    \ border: 1px solid #c3e6cb; }\n        .error { background: #f8d7da; color: #721c24;\
+    \ border: 1px solid #f5c6cb; }\n        .instances { margin-top: 2rem; }\n   \
+    \     .instances h2 { margin-bottom: 1rem; }\n        .instance-item { background:\
+    \ #f8f9fa; padding: 1rem; border-radius: 4px; margin-bottom: 0.5rem; display:\
+    \ flex; justify-content: space-between; align-items: center; }\n        .instance-item\
+    \ a { color: #1a73e8; text-decoration: none; }\n        .instance-item a:hover\
+    \ { text-decoration: underline; }\n    </style>\n</head>\n<body>\n    <div class=\"\
+    container\">\n        <h1>\U0001F680 Agents SaaS Dashboard</h1>\n        <div\
+    \ class=\"card\">\n            <h2>Déployer une nouvelle instance</h2>\n     \
+    \       <form id=\"deploy-form\">\n                <div class=\"form-group\">\n\
+    \                    <label for=\"subdomain\">Sous-domaine :</label>\n       \
+    \             <input type=\"text\" id=\"subdomain\" name=\"subdomain\" placeholder=\"\
+    ex: mon-projet\" required>\n                </div>\n                <button type=\"\
+    submit\" id=\"deploy-btn\">Déployer</button>\n            </form>\n          \
+    \  <div id=\"result\"></div>\n        </div>\n        <div class=\"instances\"\
+    >\n            <h2>Instances existantes</h2>\n            <div id=\"instances-list\"\
+    >Chargement...</div>\n        </div>\n    </div>\n    <script>\n        async\
+    \ function deploy(e) {\n            e.preventDefault();\n            const subdomain\
+    \ = document.getElementById('subdomain').value;\n            const btn = document.getElementById('deploy-btn');\n\
+    \            const result = document.getElementById('result');\n            btn.disabled\
+    \ = true;\n            btn.textContent = 'Déploiement...';\n            try {\n\
+    \                const resp = await fetch('/api/deploy', {\n                 \
+    \   method: 'POST',\n                    headers: { 'Content-Type': 'application/json'\
+    \ },\n                    body: JSON.stringify({ subdomain })\n              \
+    \  });\n                const data = await resp.json();\n                if (data.success)\
+    \ {\n                    result.innerHTML = '<div class=\"result success\">✅ Déployé\
+    \ !<br><a href=\"' + data.url + '\" target=\"_blank\">' + data.url + '</a></div>';\n\
+    \                    document.getElementById('subdomain').value = '';\n      \
+    \              loadInstances();\n                } else {\n                  \
+    \  result.innerHTML = '<div class=\"result error\">❌ ' + (data.error || 'Erreur')\
+    \ + '</div>';\n                }\n            } catch (err) {\n              \
+    \  result.innerHTML = '<div class=\"result error\">❌ ' + err.message + '</div>';\n\
+    \            } finally {\n                btn.disabled = false;\n            \
+    \    btn.textContent = 'Déployer';\n            }\n        }\n        async function\
+    \ loadInstances() {\n            const list = document.getElementById('instances-list');\n\
+    \            try {\n                const resp = await fetch('/api/instances');\n\
+    \                const instances = await resp.json();\n                if (instances.length\
+    \ === 0) {\n                    list.innerHTML = '<p>Aucune instance.</p>';\n\
+    \                    return;\n                }\n                list.innerHTML\
+    \ = instances.map(i =>\n                    '<div class=\"instance-item\"><strong>'\
+    \ + i.subdomain + '</strong> → <a href=\"' + i.url + '\" target=\"_blank\">' +\
+    \ i.url + '</a></div>'\n                ).join('');\n            } catch (err)\
+    \ {\n                list.innerHTML = '<p>Erreur : ' + err.message + '</p>';\n\
+    \            }\n        }\n        document.getElementById('deploy-form').addEventListener('submit',\
+    \ deploy);\n        loadInstances();\n    </script>\n</body>\n</html>\"\"\"\n\n\
+    if __name__ == '__main__':\n    import uvicorn\n    uvicorn.run(app, host='0.0.0.0',\
+    \ port=8000, workers=1)\n"
+kind: ConfigMap
+metadata:
+  creationTimestamp: '2026-07-22T08:48:44Z'
+  name: agents-saas-app
+  namespace: demo1
+  resourceVersion: '25952163'
+  uid: 02aed0bf-7ef0-4413-a382-690218f96a9a

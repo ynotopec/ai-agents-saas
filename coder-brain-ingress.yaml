@@ -1,0 +1,28 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: coder-brain-ingress
+  namespace: demo1
+  labels:
+    app: coder-brain
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    kubernetes.io/ingress.class: public
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: public
+  rules:
+  - host: coder-brain.demo1.infocepo.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: coder-brain-svc
+            port:
+              number: 80
+  tls:
+  - hosts:
+    - coder-brain.demo1.infocepo.com
+    secretName: coder-brain-tls

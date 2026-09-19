@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: coder-brain-svc
+  namespace: demo1
+  labels:
+    app: coder-brain
+spec:
+  selector:
+    app: coder-brain
+  ports:
+  - port: 80
+    targetPort: 8000
+    protocol: TCP
+    name: http

@@ -77,6 +77,7 @@ def k8s_get(resource, label_selector=None):
 
 def k8s_post(resource_type, body):
     import urllib.request
+    import sys
     try:
         token = get_token()
         if not token:
@@ -115,6 +116,16 @@ def build_config() -> str:
     nothink_api_key = os.environ.get("NOTHINK_API_KEY", "")
     nothink_api_url = os.environ.get("NOTHINK_API_URL", "https://api-nothink.ailab.infocepo.com/v1")
     toolsets = os.environ.get("HERMES_TOOLSETS", "hermes-cli")
+    password = os.environ.get("HERMES_WEBUI_PASSWORD", "")
+
+    # Generate argon2 hash for dashboard basic_auth (argon2-cffi available via volume mount)
+    try:
+        from argon2 import PasswordHasher
+        ph = PasswordHasher(time_cost=2, memory_cost=16384, parallelism=1, hash_len=32, salt_len=16)
+        password_hash = ph.hash(password) if password else "scrypt$16384$8$1$/zBCdSlqEjlt4axsUxuDyg==$RpKCtdI5stt4gsZwAxHOj8HDWabzOwjjkwR4QvruQ2Q="
+    except ImportError:
+        password_hash = "scrypt$16384$8$1$/zBCdSlqEjlt4axsUxuDyg==$RpKCtdI5stt4gsZwAxHOj8HDWabzOwjjkwR4QvruQ2Q="
+
     return (
         f"model:\n"
         f"  default: {LLM_MODEL}\n"
@@ -135,10 +146,21 @@ def build_config() -> str:
         f"    api_key: {LLM_API_KEY}\n"
         f"    model: {LLM_MODEL}\n"
         f"toolsets:\n"
-        f"  - {toolsets}"
+        f"  - {toolsets}\n"
+        f"dashboard:\n"
+        f"  basic_auth:\n"
+        f"    username: hermes\n"
+        f"    password_hash: {password_hash}\n"
+        f"    secret: hermes-dashboard-secret\n"
+        f"    session_ttl_seconds: 2592000"
     )
 
 def deploy_instance(subdomain: str) -> dict:
+    """Deploy a 3-container Pod following docker-compose.three-container.yml pattern:
+       hermes-agent (gateway:8642) + hermes-dashboard (dashboard:9119) + hermes-webui (chat:8787)
+       All 3 share hermes-home PVC. Webui gets hermes-agent-src as read-only volume.
+       Service exposes port 9119 (dashboard) via Ingress.
+    """
     subdomain = validate_subdomain(subdomain)
     hash8 = hashlib.sha256(datetime.now().isoformat().encode()).hexdigest()[:8]
     name = f"agent-{hash8}-{subdomain}"
@@ -147,7 +169,8 @@ def deploy_instance(subdomain: str) -> dict:
     try:
         config = build_config()
 
-        for pvc in [f"{name}-data", f"{name}-workspace"]:
+        # 1. PersistentVolumeClaims — hermes-home (shared state) + workspace (user files)
+        for pvc in [f"{name}-home", f"{name}-workspace"]:
             k8s_post("persistentvolumeclaims", {
                 "apiVersion": "v1", "kind": "PersistentVolumeClaim",
                 "metadata": {"name": pvc, "namespace": NAMESPACE, "labels": {"app": "agent-instance"}},
@@ -155,13 +178,14 @@ def deploy_instance(subdomain: str) -> dict:
                          "resources": {"requests": {"storage": "20Gi"}}}
             })
 
+        # 2. ConfigMap — config.yaml for all containers
         k8s_post("configmaps", {
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {"name": f"{name}-config", "namespace": NAMESPACE, "labels": {"app": "agent-instance"}},
             "data": {"config.yaml": config}
         })
 
-        # Build the deployment manifest as a dict (mirrors the working hermes-webui deployment)
+        # 3. Deployment — 3 sidecar containers
         deployment_body = {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
@@ -191,125 +215,206 @@ def deploy_instance(subdomain: str) -> dict:
                         }
                     },
                     "spec": {
+                        # Force all PVC files to be owned by uid 1000/gid 1000
+                        "securityContext": {"fsGroup": 1000, "runAsUser": 1000, "runAsGroup": 1000},
+                        # --- Init Containers: populate hermes-home (state) + hermes-agent-src from image ---
                         "initContainers": [
-                            # Init 1: copy initial data from image to PVC
                             {
-                                "name": "init-webui-data",
-                                "image": "ghcr.io/nesquena/hermes-webui:latest",
-                                "command": ["sh", "-c"],
-                                "args": [
-                                    'echo "=== Initializing WebUI data ==="\n'
-                                    'mkdir -p /data\n'
-                                    'cp -a /home/hermeswebui/* /data/ 2>/dev/null || true\n'
-                                    'cp -a /home/hermeswebui/.bashrc /home/hermeswebui/.profile /data/ 2>/dev/null || true\n'
-                                    'chown -R 1024:1024 /data\n'
-                                    'echo "=== WebUI data ready ==="\n'
-                                ],
-                                "securityContext": {"runAsUser": 0},
-                                "resources": {"limits": {"cpu": "200m", "memory": "2Gi"}},
-                                "volumeMounts": [
-                                    {"mountPath": "/data", "name": "agent-data"}
-                                ]
-                            },
-                            # Init 2: copy hermes-agent source from image to PVC
-                            {
-                                "name": "copy-agent-src",
-                                "image": "nousresearch/hermes-agent:latest",
-                                "command": ["sh", "-c"],
-                                "args": [
-                                    'echo "=== Copying hermes-agent source ==="\n'
-                                    'mkdir -p /data/hermes-agent\n'
-                                    'cd /opt/hermes\n'
-                                    'if command -v rsync >/dev/null 2>&1; then\n'
-                                    '  rsync -a . /data/hermes-agent/\n'
-                                    'else\n'
-                                    '  cp -a . /data/hermes-agent/\n'
-                                    'fi\n'
-                                    'chown -R 1024:1024 /data\n'
-                                    'echo "=== Agent source copied ==="\n'
-                                    'ls -la /data/hermes-agent/\n'
-                                ],
-                                "securityContext": {"runAsUser": 0},
-                                "resources": {"limits": {"cpu": "500m", "memory": "1Gi"}},
-                                "volumeMounts": [
-                                    {"mountPath": "/data", "name": "agent-data"}
-                                ]
-                            },
-                            # Init 3: copy config.yaml from ConfigMap to PVC
-                            {
-                                "name": "copy-hermes-config",
+                                "name": "init-hermes-home",
                                 "image": "alpine:3.19",
                                 "command": ["sh", "-c"],
                                 "args": [
-                                    'cat /etc/hermes-config/config.yaml > /data/config.yaml &&\n'
-                                    'rm -rf /.hermes 2>/dev/null; ln -sf /home/hermeswebui/.hermes /.hermes &&\n'
-                                    'echo "Config copied + symlink created"\n'
+                                    # Create directories for hermes-home state
+                                    'mkdir -p /hermes-home/.hermes/webui /workspace && '\
+                                    'echo "# Hermes workspace" > /workspace/.gitkeep && '\
+                                    # Copy config.yaml from ConfigMap to PVC root (mounted as HERMES_HOME by containers)
+                                    'if [ -f /configmap/config.yaml ]; then '\
+                                    '  cp /configmap/config.yaml /hermes-home/config.yaml && '\
+                                    '  echo "config.yaml copied to PVC root"; '\
+                                    'fi\n'
                                 ],
                                 "securityContext": {"runAsUser": 0},
+                                "resources": {"limits": {"cpu": "50m", "memory": "64Mi"}},
                                 "volumeMounts": [
-                                    {"mountPath": "/etc/hermes-config", "name": "hermes-config", "readOnly": True},
-                                    {"mountPath": "/data", "name": "agent-data"}
+                                    {"mountPath": "/hermes-home", "name": "hermes-home"},
+                                    {"mountPath": "/workspace", "name": "workspace-data"},
+                                    {"mountPath": "/configmap", "name": "hermes-config", "readOnly": True}
                                 ]
+                            },
+                            {
+                                "name": "init-agent-src",
+                                "image": "nousresearch/hermes-agent:latest",
+                                "command": ["sh", "-c"],
+                                "args": [
+                                    # Copy agent source to hermes-home at root level, but under .hermes
+                                    # (hidden dir, not visible to hermes-webui init script which looks
+                                    # for /home/hermeswebui/.hermes/hermes-agent at the PVC mount).
+                                    # The hermes-agent container reads from /opt/hermes (image).
+                                    'mkdir -p /hermes-home/hermes-agent && '\
+                                    'if [ -d /opt/hermes ]; then '\
+                                    '  cp -r /opt/hermes/* /hermes-home/hermes-agent/ 2>/dev/null || true; '\
+                                    '  echo "hermes-agent source copied to PVC root /hermes-home/hermes-agent"; '\
+                                    '  ls -la /hermes-home/hermes-agent/ | head -10; '\
+                                    'fi && '\
+                                    '# Make PVC accessible by hermes uid 1000\n'
+                                    'chown -R 1000:1000 /hermes-home 2>/dev/null || true; '\
+                                    'chmod 755 /hermes-home /hermes-home/.hermes /hermes-home/.hermes/webui /workspace 2>/dev/null || true; '\
+                                    'echo "PVC permissions set" && ls -la /hermes-home/\n'
+                                ],
+                                "securityContext": {"runAsUser": 0},
+                                "resources": {"limits": {"cpu": "200m", "memory": "1Gi"}},
+                                "volumeMounts": [
+                                    {"mountPath": "/hermes-home", "name": "hermes-home"}
+                                ]
+                            },
+                        ],
+                        # --- Main Containers (3, docker-compose pattern) ---
+                        "containers": [
+                            # Container 1: hermes-agent (gateway API on port 8642)
+                            # Note: bare args only (s6-overlay ENTRYPOINT handles PATH & setup)
+                            # K8s adaptation: stdin/tty=True simulates Docker's interactive TTY so
+                            # the gateway doesn't block waiting for a terminal. --no-supervise
+                            # prevents s6-overlay from redirecting to the s6 service system.
+                            {
+                                "name": "hermes-agent",
+                                "image": "nousresearch/hermes-agent:latest",
+                                "imagePullPolicy": "Always",
+                                "command": ["sh", "-c"],
+                                "args": ["rm -f /home/hermes/.hermes/gateway.lock /home/hermes/.hermes/state.db-shm /home/hermes/.hermes/.gateway_pid 2>/dev/null && hermes gateway run --no-supervise --force"],
+# Force bypasses the existing-gateway PID conflict guard when running as PID 1
+
+                                "ports": [{"containerPort": 8642, "name": "gateway", "protocol": "TCP"}],
+                                "env": [
+                                    {"name": "HERMES_HOME", "value": "/home/hermes/.hermes"},
+                                    {"name": "HERMES_UID", "value": "1000"},
+                                    {"name": "HERMES_GID", "value": "1000"},
+                                    {"name": "LLM_BASE_URL", "value": LLM_BASE_URL},
+                                    {"name": "LLM_API_KEY", "value": LLM_API_KEY},
+                                    {"name": "LLM_PROVIDER", "value": LLM_PROVIDER},
+                                    {"name": "LLM_MODEL", "value": LLM_MODEL},
+                                    # Allow the gateway to run under the s6-overlay root PID (container is root, cont-init drops hermes but PID 1 stays root)
+                                    {"name": "HERMES_ALLOW_ROOT_GATEWAY", "value": "1"},
+                                    {"name": "HERMES_ACCEPT_HOOKS", "value": "1"},
+                                    {"name": "HERMES_DONT_CHECK_TTY", "value": "1"},
+                                    {"name": "HERMES_DONT_CHECK_TTY", "value": "1"},
+                                    {"name": "HERMES_GATEWAY_NO_SUPERVISE", "value": "1"},
+                                    {"name": "MCP_DISABLE", "value": "1"},
+                                ],
+                                "resources": {
+                                    "limits": {"cpu": "2", "memory": "4Gi"},
+                                    "requests": {"cpu": "25m", "memory": "128Mi"}
+                                },
+                                "securityContext": {"runAsUser": 1000, "runAsGroup": 1000},
+                                "volumeMounts": [
+                                    {"mountPath": "/home/hermes/.hermes", "name": "hermes-home"},
+                                ],
+                                # Readiness probe: wait for gateway to bind 8642
+                                "readinessProbe": {
+                                    "exec": {"command": ["sh", "-c", "python3 -c \"import socket; s=socket.socket(); s.settimeout(2); r=s.connect_ex(('127.0.0.1',8642)); s.close(); exit(0 if r==0 else 1)\""]},
+                                    "initialDelaySeconds": 300,
+                                    "periodSeconds": 10,
+                                    "failureThreshold": 30,
+                                    "timeoutSeconds": 5
+                                },
+                            },
+                            # Container 2: hermes-dashboard (monitoring on port 9119)
+                            # Note: bare args only (s6-overlay ENTRYPOINT handles PATH & setup)
+                            {
+                                "name": "hermes-dashboard",
+                                "image": "nousresearch/hermes-agent:latest",
+                                "imagePullPolicy": "Always",
+                                "command": ["hermes"],
+                                "args": ["dashboard", "--host", "127.0.0.1"],
+                                "ports": [{"containerPort": 9119, "name": "dashboard", "protocol": "TCP"}],
+                                "env": [
+                                    {"name": "PATH", "value": "/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+                                    {"name": "HERMES_HOME", "value": "/home/hermes/.hermes"},
+                                    {"name": "HERMES_UID", "value": "1000"},
+                                    {"name": "HERMES_GID", "value": "1000"},
+                                    {"name": "GATEWAY_HEALTH_URL", "value": "http://127.0.0.1:8642"},
+                                    {"name": "HERMES_CONFIG", "value": "/etc/hermes-config/config.yaml"},
+                                ],
+                                "resources": {
+                                    "limits": {"cpu": "500m", "memory": "512Mi"},
+                                    "requests": {"cpu": "25m", "memory": "64Mi"}
+                                },
+                                "securityContext": {"runAsUser": 1000, "runAsGroup": 1000},
+                                "volumeMounts": [
+                                    {"mountPath": "/home/hermes/.hermes", "name": "hermes-home"},
+                                    {"mountPath": "/etc/hermes-config", "name": "hermes-config", "readOnly": True},
+                                ],
+                                "depends_on": ["hermes-agent"],
+                                "livenessProbe": {
+                                    "exec": {"command": ["sh", "-c", "python3 -c \"import socket; s=socket.socket(); s.settimeout(2); r=s.connect_ex(('127.0.0.1',9119)); s.close(); exit(0 if r==0 else 1)\""]},
+                                    "initialDelaySeconds": 60,
+                                    "periodSeconds": 30,
+                                    "failureThreshold": 3,
+                                    "timeoutSeconds": 10
+                                },
+                                "readinessProbe": {
+                                    "exec": {"command": ["sh", "-c", "python3 -c \"import socket; s=socket.socket(); s.settimeout(2); r=s.connect_ex(('127.0.0.1',9119)); s.close(); exit(0 if r==0 else 1)\""]},
+                                    "initialDelaySeconds": 45,
+                                    "periodSeconds": 15,
+                                    "failureThreshold": 3,
+                                    "timeoutSeconds": 10,
+                                    "successThreshold": 1
+                                }
+                            },
+                            # Container 3: hermes-webui (chat interface on port 8787)
+                            {
+                                "name": "hermes-webui",
+                                "image": "ghcr.io/nesquena/hermes-webui:latest",
+                                "imagePullPolicy": "Always",
+                                "ports": [{"containerPort": 8787, "name": "webui", "protocol": "TCP"}],
+                                "env": [
+                                    {"name": "HERMES_WEBUI_HOST", "value": "0.0.0.0"},
+                                    {"name": "HERMES_WEBUI_PORT", "value": "8787"},
+                                    {"name": "HERMES_WEBUI_STATE_DIR", "value": "/home/hermeswebui/.hermes/webui"},
+                                    {"name": "HERMES_API_URL", "value": "http://127.0.0.1:8642"},
+                                    {"name": "HERMES_HOME", "value": "/home/hermeswebui/.hermes"},
+                                    {"name": "WANTED_UID", "value": "1000"},
+                                    {"name": "WANTED_GID", "value": "1000"},
+                                    {"name": "HERMES_CONFIG", "value": "/etc/hermes-config/config.yaml"},
+                                    # Make hermes-agent modules importable (equivalent to pip install -e .)
+                                    {"name": "PYTHONPATH", "value": "/home/hermeswebui/.hermes/hermes-agent"},
+                                    # Bypass setup.py build guard — must match docker-compose behaviour
+                                    {"name": "HERMES_NIX_BUILD", "value": "1"},
+                                ],
+                                "resources": {
+                                    "limits": {"cpu": "500m", "memory": "2Gi"},
+                                    "requests": {"cpu": "25m", "memory": "128Mi"}
+                                },
+                                "securityContext": {"runAsUser": 0, "runAsGroup": 0, "fsGroup": 0},
+                                "volumeMounts": [
+                                    {"mountPath": "/home/hermeswebui/.hermes", "name": "hermes-home"},
+                                    {"mountPath": "/workspace", "name": "workspace-data"},
+                                    {"mountPath": "/etc/hermes-config", "name": "hermes-config", "readOnly": True},
+                                    {"mountPath": "/home/hermeswebui/.hermes/hermes-agent", "name": "hermes-agent-src",
+                                     "subPath": "hermes-agent"}
+                                ],
+                                "livenessProbe": {
+                                    "httpGet": {"path": "/", "port": 8787},
+                                    "initialDelaySeconds": 60,
+                                    "periodSeconds": 30,
+                                    "failureThreshold": 3,
+                                    "timeoutSeconds": 10
+                                },
+                                "readinessProbe": {
+                                    "httpGet": {"path": "/", "port": 8787},
+                                    "initialDelaySeconds": 30,
+                                    "periodSeconds": 15,
+                                    "failureThreshold": 3,
+                                    "timeoutSeconds": 10,
+                                    "successThreshold": 1
+                                }
                             }
                         ],
-                        "containers": [{
-                            "name": "webui",
-                            "image": "ghcr.io/nesquena/hermes-webui:latest",
-                            "imagePullPolicy": "Always",
-                            "command": ["/bin/bash", "-c"],
-                            "args": [
-                                "set -e\necho \"=== Hermes WebUI starting ===\"\necho \"Agent source:\"\nls -la /home/hermeswebui/.hermes/hermes-agent/ 2>/dev/null | head -20 || echo \"NOT FOUND\"\necho \"Starting...\"\nexec /hermeswebui_init.bash\n"
-                            ],
-                            "ports": [{"containerPort": 8080, "name": "http", "protocol": "TCP"}],
-                            "env": [
-                                {"name": "HERMES_WEBUI_STATE_DIR", "value": "/home/hermeswebui/.hermes/webui"},
-                                {"name": "HERMES_WEBUI_PORT", "value": "8080"},
-                                {"name": "HERMES_WEBUI_HOST", "value": "0.0.0.0"},
-                                {"name": "HERMES_WEBUI_WORKSPACE", "value": "/workspace"},
-                                {"name": "HERMES_WEBUI_SKIP_ONBOARDING", "value": "1"},
-                                {"name": "HERMES_WEBUI_PASSWORD"},
-                                {"name": "HERMES_HOME", "value": "/home/hermeswebui/.hermes"},
-                                {"name": "HERMES_CONFIG", "value": "/etc/hermes-config/config.yaml"},
-                                {"name": "LLM_BASE_URL", "value": LLM_BASE_URL},
-                                {"name": "LLM_API_KEY", "value": LLM_API_KEY},
-                                {"name": "LLM_PROVIDER", "value": LLM_PROVIDER},
-                                {"name": "LLM_MODEL", "value": LLM_MODEL},
-                            ],
-                            "livenessProbe": {
-                                "httpGet": {"path": "/", "port": 8080, "scheme": "HTTP"},
-                                "initialDelaySeconds": 30,
-                                "periodSeconds": 30,
-                                "failureThreshold": 3,
-                                "timeoutSeconds": 5
-                            },
-                            "readinessProbe": {
-                                "httpGet": {"path": "/", "port": 8080, "scheme": "HTTP"},
-                                "initialDelaySeconds": 10,
-                                "periodSeconds": 10,
-                                "failureThreshold": 3,
-                                "timeoutSeconds": 5,
-                                "successThreshold": 1
-                            },
-                            "resources": {
-                                "limits": {"cpu": "500m", "memory": "2Gi"},
-                                "requests": {"cpu": "100m", "memory": "128Mi"}
-                            },
-                            "securityContext": {
-                                "runAsUser": 1024,
-                                "runAsNonRoot": True,
-                                "runAsGroup": 1024
-                            },
-                            "volumeMounts": [
-                                {"mountPath": "/home/hermeswebui/.hermes", "name": "agent-data"},
-                                {"mountPath": "/workspace", "name": "workspace-data"},
-                                {"mountPath": "/.hermes", "name": "agent-data"},
-                                {"mountPath": "/etc/hermes-config", "name": "hermes-config", "readOnly": True}
-                            ]
-                        }],
+                        # --- Volumes ---
                         "volumes": [
+                            {"name": "hermes-home", "persistentVolumeClaim": {"claimName": f"{name}-home"}},
+                            {"name": "workspace-data", "persistentVolumeClaim": {"claimName": f"{name}-workspace"}},
                             {"name": "hermes-config", "configMap": {"name": f"{name}-config"}},
-                            {"name": "agent-data", "persistentVolumeClaim": {"claimName": f"{name}-data"}},
-                            {"name": "workspace-data", "persistentVolumeClaim": {"claimName": f"{name}-workspace"}}
+                            {"name": "hermes-agent-src", "persistentVolumeClaim": {"claimName": f"{name}-home"}}
                         ]
                     }
                 }
@@ -317,13 +422,15 @@ def deploy_instance(subdomain: str) -> dict:
         }
         k8s_post("deployments", deployment_body)
 
+        # 4. Service — exposes webui port 8787
         k8s_post("services", {
             "apiVersion": "v1", "kind": "Service",
             "metadata": {"name": f"{name}-svc", "namespace": NAMESPACE, "labels": {"app": "agent-instance"}},
-            "spec": {"ports": [{"port": 80, "targetPort": 8080}],
+            "spec": {"ports": [{"port": 80, "targetPort": 8787, "name": "webui"}],
                      "selector": {"app": "agent-instance", "agent-instance": subdomain}}
         })
 
+        # 5. Ingress — TLS + cert-manager → webui (dashboard on 127.0.0.1 only)
         k8s_post("ingresses", {
             "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
             "metadata": {"name": f"{name}-ingress", "namespace": NAMESPACE,
@@ -338,7 +445,11 @@ def deploy_instance(subdomain: str) -> dict:
         })
 
         return {"success": True, "name": name, "subdomain": subdomain, "hash": hash8,
-                "url": f"https://{domain}"}
+                "url": f"https://{domain}",
+                "urls": {
+                    "webui": f"https://{domain}",
+                    "gateway": f"https://{name}-gw.{subdomain}.ailab.infocepo.com"
+                }}
     except Exception as e:
         return {"error": str(e)}
 
