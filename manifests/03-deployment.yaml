@@ -33,7 +33,7 @@ spec:
               name: agents-saas-secrets
               key: DEPLOY_TOKEN
         - name: LLM_BASE_URL
-          value: "https://api-nothink.ailab.infocepo.com/v1"
+          value: "https://api-llm-custom.ailab.infocepo.com/v1"
         - name: LLM_API_KEY
           valueFrom:
             secretKeyRef:

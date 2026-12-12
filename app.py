@@ -38,7 +38,7 @@ SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
 # Env vars for configurable LLM settings (defaults from local config)
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api-nothink.ailab.infocepo.com/v1")
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api-llm-custom.ailab.infocepo.com/v1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "infocepo-alias")
 LLM_MODEL = os.environ.get("LLM_MODEL", "ai-thinking")
@@ -179,7 +179,7 @@ def list_instances():
 def build_config() -> str:
     """Generate hermes config.yaml from env vars or defaults."""
     nothink_api_key = os.environ.get("NOTHINK_API_KEY", "")
-    nothink_api_url = os.environ.get("NOTHINK_API_URL", "https://api-nothink.ailab.infocepo.com/v1")
+    nothink_api_url = os.environ.get("NOTHINK_API_URL", "https://api-llm-custom.ailab.infocepo.com/v1")
     toolsets = os.environ.get("HERMES_TOOLSETS", "hermes-cli")
     model = os.environ.get("LLM_MODEL", LLM_MODEL)
     provider = os.environ.get("LLM_PROVIDER", LLM_PROVIDER)

@@ -94,13 +94,13 @@ print(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": sys
       default: ai-thinking
       provider: custom
       context_length: ${LLM_CONTEXT_LENGTH:-262144}
-      base_url: https://api-nothink.ailab.infocepo.com/v1
+      base_url: https://api-llm-custom.ailab.infocepo.com/v1
       api_key: ${llm_key_yaml}
     providers:
       ai-nothink:
         name: ai-nothink
         type: openai
-        api_url: https://api-nothink.ailab.infocepo.com/v1
+        api_url: https://api-llm-custom.ailab.infocepo.com/v1
         api_key: ${llm_key_yaml}
     fallback_providers: []
     toolsets:

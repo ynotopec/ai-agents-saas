@@ -200,7 +200,7 @@ def render_deployment(name, namespace, subdomain, instance_hash, *, secret_name=
               {"name": "HERMES_GID", "value": "1000"},
               {"name": "HERMES_CONFIG", "value": "/etc/hermes-config/config.yaml"}]
     env = common + [{"name": key, "value": os.environ.get(key, default)} for key, default in (
-        ("LLM_BASE_URL", "https://api-nothink.ailab.infocepo.com/v1"),
+        ("LLM_BASE_URL", "https://api-llm-custom.ailab.infocepo.com/v1"),
         ("LLM_PROVIDER", "infocepo-alias"), ("LLM_MODEL", "ai-thinking"),
         ("HERMES_ALLOW_ROOT_GATEWAY", "1"), ("HERMES_ACCEPT_HOOKS", "1"),
         ("HERMES_DONT_CHECK_TTY", "1"),
