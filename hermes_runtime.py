@@ -95,6 +95,7 @@ def repair_pod_spec(spec, name, *, password_secret=None, gateway_secret=None, im
     """Update only the Hermes runtime; retain PVCs, resources and extra sidecars."""
     agent_image, webui_image = images or runtime_settings()
     spec = copy.deepcopy(spec)
+    spec["containers"] = [c for c in spec.get("containers", []) if c["name"] != "hermes-dashboard"]
     containers = {c["name"]: c for c in spec.get("containers", [])}
     if not {"hermes-agent", "hermes-webui"} <= containers.keys():
         raise ValueError("Migration requires an agent-saas Agent + WebUI deployment")
@@ -116,14 +117,13 @@ def repair_pod_spec(spec, name, *, password_secret=None, gateway_secret=None, im
                                "limits": {"cpu": "200m", "memory": "1Gi"}},
                  "volumeMounts": [{"name": "hermes-agent-src", "mountPath": "/agent-src"}]})
     spec["initContainers"] = init
-    for c in spec["containers"]:
-        if c["name"] in ("hermes-agent", "hermes-dashboard"):
-            c["image"] = agent_image
-            c["imagePullPolicy"] = "IfNotPresent"
-            c.pop("command", None)
-            c["env"] = [e for e in c.get("env", []) if e["name"] != "HERMES_GATEWAY_NO_SUPERVISE"]
-            c["args"] = ["gateway", "run"] if c["name"] == "hermes-agent" else ["dashboard", "--host", "127.0.0.1"]
-            c["securityContext"] = dict(c.get("securityContext", {}), runAsUser=0, runAsGroup=0)
+    agent = containers["hermes-agent"]
+    agent["image"] = agent_image
+    agent["imagePullPolicy"] = "IfNotPresent"
+    agent.pop("command", None)
+    agent["env"] = [e for e in agent.get("env", []) if e["name"] != "HERMES_GATEWAY_NO_SUPERVISE"]
+    agent["args"] = ["gateway", "run"]
+    agent["securityContext"] = dict(agent.get("securityContext", {}), runAsUser=0, runAsGroup=0)
     webui = containers["hermes-webui"]
     webui["image"] = webui_image
     webui["imagePullPolicy"] = "IfNotPresent"
@@ -148,12 +148,6 @@ def repair_pod_spec(spec, name, *, password_secret=None, gateway_secret=None, im
         containers["hermes-agent"]["env"] = _put(containers["hermes-agent"].get("env", []), key)
     if key is None or ("value" in key and not key["value"].strip()):
         raise ValueError("Agent API_SERVER_KEY is missing; cannot configure gateway authentication")
-    # Both official Agent images run stage2 against the same home. Without
-    # this key, the dashboard generates a new .env key after init reconciliation.
-    if "hermes-dashboard" in containers:
-        dashboard = containers["hermes-dashboard"]
-        dashboard["env"] = _put(dashboard.get("env", []), copy.deepcopy(key))
-    agent = containers["hermes-agent"]
     home_env = next((e for e in agent.get("env", []) if e["name"] == "HERMES_HOME"),
                     {"name": "HERMES_HOME", "value": "/home/hermes/.hermes"})
     home_path = home_env.get("value")
@@ -224,15 +218,6 @@ def render_deployment(name, namespace, subdomain, instance_hash, *, secret_name=
              "readinessProbe": {"tcpSocket": {"port": 8642}, "periodSeconds": 10},
              "resources": {"requests": {"cpu": "25m", "memory": "128Mi"},
                            "limits": {"cpu": "2", "memory": "4Gi"}}},
-            {"name": "hermes-dashboard", "image": agent_image,
-             "command": ["hermes", "dashboard", "--host", "127.0.0.1"],
-             "env": common + [{"name": "GATEWAY_HEALTH_URL", "value": "http://127.0.0.1:8642"}],
-             "ports": [{"containerPort": 9119, "name": "dashboard"}],
-             "volumeMounts": [home, config],
-             "readinessProbe": {"exec": {"command": ["sh", "-c", "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\",9119),timeout=3); s.close()'"]}, "periodSeconds": 15},
-             "livenessProbe": {"exec": {"command": ["sh", "-c", "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\",9119),timeout=3); s.close()'"]}, "initialDelaySeconds": 60, "periodSeconds": 30},
-             "resources": {"requests": {"cpu": "25m", "memory": "64Mi"},
-                           "limits": {"cpu": "500m", "memory": "512Mi"}}},
             {"name": "hermes-webui", "image": webui_image,
              "securityContext": {"runAsUser": 0, "runAsGroup": 0},
              "ports": [{"containerPort": 8787, "name": "webui"}],
@@ -260,3 +245,85 @@ def render_deployment(name, namespace, subdomain, instance_hash, *, secret_name=
                  "template": {"metadata": {"labels": labels}, "spec": repair_pod_spec(
                      spec, name, password_secret=secret_name, gateway_secret=secret_name, images=(agent_image, webui_image))}}}]}
 
+
+
+# The Webapp is served by the gateway. Keep its configuration off the user's PVC.
+WEBAPP_PASSWORD = "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"
+WEBAPP_ANNOTATION = "agents-saas.infocepo.com/webapp"
+WEBAPP_PROBE = r'''import http.client, json, socket
+from pathlib import Path
+if not Path("/opt/hermes/apps/desktop/dist-webapp/index.html").is_file():
+    raise SystemExit("Missing Webapp bundle")
+with socket.create_connection(("127.0.0.1", 8642), timeout=2):
+    pass
+client = http.client.HTTPConnection("127.0.0.1", 9120, timeout=3)
+client.request("GET", "/api/sessions", headers={"X-Forwarded-Prefix": "/app"})
+response = client.getresponse()
+if response.status != 401 or json.loads(response.read(16384))["login_url"].split("?")[0] != "/app/login":
+    raise SystemExit("Expected authenticated Webapp with prefix support")
+'''
+
+
+def check_webapp_image(image):
+    if image.endswith("sha256:fca358f12efd65bfaaca05884166f15c0e2788375ca30d77061ac1ebc96452b7"):
+        raise ValueError("The September Agent image has no Webapp. Validate a compatible release first.")
+
+
+def enable_webapp(template, domain):
+    """Enable an authenticated Webapp on an already rendered PodTemplateSpec."""
+    import json
+    spec = template["spec"]
+    containers = {c["name"]: c for c in spec["containers"]}
+    agent = containers["hermes-agent"]
+    check_webapp_image(agent["image"])
+    webui = containers["hermes-webui"]
+    password = next((e for e in webui["env"] if e["name"] == "HERMES_WEBUI_PASSWORD"), {})
+    ref = password.get("valueFrom", {}).get("secretKeyRef", {})
+    if not ref.get("name") or not ref.get("key") or ref.get("optional"):
+        raise ValueError("Webapp requires a mandatory WebUI password Secret")
+    if any(e["name"] == "HERMES_MANAGED_DIR" for e in agent["env"]) and (
+            WEBAPP_ANNOTATION not in template.get("metadata", {}).get("annotations", {})):
+        raise ValueError("Refusing to replace an existing Hermes managed configuration")
+    metadata = template.setdefault("metadata", {})
+    metadata["labels"] = {**metadata.get("labels", {}), "hermes-webapp": "enabled"}
+    metadata.setdefault("annotations", {})[WEBAPP_ANNOTATION] = json.dumps({
+        "webapp": {"enabled": True, "host": "0.0.0.0", "port": 9120,
+                   "public_url": f"https://{domain}/app"}})
+    volume = "webapp-managed"
+    mount = "/etc/hermes-webapp"
+    spec["volumes"] = _put(spec["volumes"], {"name": volume, "downwardAPI": {"items": [{
+        "path": "config.yaml", "fieldRef": {"fieldPath": f"metadata.annotations['{WEBAPP_ANNOTATION}']"}}]}})
+    agent["volumeMounts"] = _put(agent["volumeMounts"], {
+        "name": volume, "mountPath": mount, "readOnly": True})
+    for item in ({"name": "HERMES_MANAGED_DIR", "value": mount},
+                 {"name": "HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "value": "admin"},
+                 {"name": WEBAPP_PASSWORD, "valueFrom": {"secretKeyRef": copy.deepcopy(ref)}}):
+        agent["env"] = _put(agent["env"], item)
+    agent["ports"] = _put(agent.get("ports", []), {"name": "webapp", "containerPort": 9120})
+    agent["readinessProbe"] = {"exec": {"command": ["python3", "-c", WEBAPP_PROBE]},
+                               "timeoutSeconds": 8, "periodSeconds": 15}
+
+
+def webapp_routes(deployment, domain):
+    """Route just /app through Traefik, keeping the root Ingress and certificate."""
+    meta = deployment["metadata"]
+    name, namespace = meta["name"], meta["namespace"]
+    route = name + "-app"
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    if labels.get("hermes-webapp") != "enabled":
+        raise ValueError("Webapp not enabled")
+    selector = {**deployment["spec"]["selector"]["matchLabels"], "hermes-webapp": "enabled"}
+    metadata = {"name": route, "namespace": namespace, "labels": {"app": "agent-instance"}}
+    service = {"apiVersion": "v1", "kind": "Service", "metadata": metadata,
+               "spec": {"selector": selector, "ports": [{"name": "webapp", "port": 9120, "targetPort": "webapp"}]}}
+    annotations = {"traefik.ingress.kubernetes.io/router.middlewares":
+                   f"{namespace}-agents-saas-strip-app@kubernetescrd",
+                   "traefik.ingress.kubernetes.io/router.tls": "true"}
+    path = {"path": "/app", "pathType": "Prefix", "backend": {
+        "service": {"name": route, "port": {"number": 9120}}}}
+    ingress = {"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+               "metadata": dict(metadata, annotations=annotations),
+               "spec": {"ingressClassName": "public",
+                        "tls": [{"hosts": [domain], "secretName": name + "-tls"}],
+                        "rules": [{"host": domain, "http": {"paths": [path]}}]}}
+    return service, ingress

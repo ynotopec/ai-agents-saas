@@ -13,9 +13,8 @@ cleanup() {
   if [ "$result" -ne 0 ]; then
     docker logs "$TEST_PREFIX-webui" || true
     docker logs "$TEST_PREFIX-agent" || true
-    docker logs "$TEST_PREFIX-dashboard" || true
   fi
-  docker rm -f "$TEST_PREFIX-webui" "$TEST_PREFIX-agent" "$TEST_PREFIX-dashboard" >/dev/null 2>&1 || true
+  docker rm -f "$TEST_PREFIX-webui" "$TEST_PREFIX-agent" >/dev/null 2>&1 || true
   docker network rm "$TEST_PREFIX-net" >/dev/null 2>&1 || true
   # Container-owned files may require root cleanup; CI runners are disposable.
   rm -rf "$TEST_ROOT" 2>/dev/null || true
@@ -43,6 +42,15 @@ docker run --rm --entrypoint /opt/hermes/.venv/bin/python -u 0 \
   -v "$TEST_ROOT/reconcile-env.py:/reconcile-env.py:ro" \
   "$AGENT_IMAGE" /reconcile-env.py
 docker network create "$TEST_PREFIX-net" >/dev/null
+webapp_args=()
+if [[ ${HERMES_WEBAPP_ENABLED:-false} == true ]]; then
+  mkdir "$TEST_ROOT/managed"
+  printf '%s\n' '{"webapp":{"enabled":true,"host":"0.0.0.0","port":9120,"public_url":"https://test.example.org/app"}}' > "$TEST_ROOT/managed/config.yaml"
+  webapp_args=(-e HERMES_MANAGED_DIR=/etc/hermes-webapp
+               -v "$TEST_ROOT/managed:/etc/hermes-webapp:ro"
+               -e HERMES_DASHBOARD_BASIC_AUTH_USERNAME=admin
+               -e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=hermes-ci-disposable-password)
+fi
 # No entrypoint override: gateway run is exactly the official Compose command.
 docker run -d --name "$TEST_PREFIX-agent" --network "$TEST_PREFIX-net" \
   -e HERMES_HOME=/home/hermes/.hermes -e HERMES_UID=1000 -e HERMES_GID=1000 \
@@ -50,24 +58,7 @@ docker run -d --name "$TEST_PREFIX-agent" --network "$TEST_PREFIX-net" \
   -e API_SERVER_KEY=hermes-ci-disposable-key \
   -v "$TEST_ROOT/home:/home/hermes/.hermes" \
   -v "$TEST_ROOT/workspace:/workspace" \
-  "$AGENT_IMAGE" gateway run >/dev/null
-# Dashboard stage2 also sees the same persistent home and must not mint a key.
-docker run -d --name "$TEST_PREFIX-dashboard" --network "$TEST_PREFIX-net" \
-  -e HERMES_HOME=/home/hermes/.hermes -e HERMES_UID=1000 -e HERMES_GID=1000 \
-  -e API_SERVER_KEY=hermes-ci-disposable-key \
-  -v "$TEST_ROOT/home:/home/hermes/.hermes" \
-  "$AGENT_IMAGE" dashboard --host 127.0.0.1 >/dev/null
-wait_dashboard() {
-  for attempt in $(seq 1 60); do
-    if docker exec "$TEST_PREFIX-dashboard" python3 -c \
-      'import socket; socket.create_connection(("127.0.0.1",9119),timeout=3).close()' >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 2
-  done
-  echo "Dashboard did not start" >&2
-  return 1
-}
+  "${webapp_args[@]}" "$AGENT_IMAGE" gateway run >/dev/null
 # No entrypoint, CMD or Python override; the official WebUI performs installation.
 docker run -d --name "$TEST_PREFIX-webui" --network "$TEST_PREFIX-net" \
   -e HERMES_WEBUI_HOST=0.0.0.0 -e HERMES_WEBUI_PORT=8787 \
@@ -88,10 +79,12 @@ for attempt in $(seq 1 120); do
       'import subprocess; assert subprocess.check_output(["/bin/sh", "-c", "printf hermes-check"], text=True) == "hermes-check"; print("AIAgent + health + shell OK")'
     docker exec --user 1000 "$TEST_PREFIX-webui" /app/venv/bin/python -c \
       'import socket,sys; s=socket.create_connection((sys.argv[1],8642),timeout=5); s.close(); print("Gateway reachable")' "$TEST_PREFIX-agent"
+    if [[ ${HERMES_WEBAPP_ENABLED:-false} == true ]]; then
+      probe=$(PYTHONPATH="$REPO_DIR" python3 -c 'from hermes_runtime import WEBAPP_PROBE; print(WEBAPP_PROBE)')
+      docker exec "$TEST_PREFIX-agent" python3 -c "$probe"
+    fi
     # Restart over the persisted gateway state to catch supervision collisions.
-    wait_dashboard
-    docker restart "$TEST_PREFIX-agent" "$TEST_PREFIX-dashboard" >/dev/null
-    wait_dashboard
+    docker restart "$TEST_PREFIX-agent" >/dev/null
     docker exec --user 1000 "$TEST_PREFIX-webui" /app/venv/bin/python -c '
 import json, os, time, urllib.error, urllib.request
 url = os.environ["HERMES_API_URL"] + "/v1/models"
@@ -113,8 +106,8 @@ else:
 from pathlib import Path
 from dotenv import dotenv_values
 home = Path(os.environ.get("HERMES_HOME", "/home/hermeswebui/.hermes"))
-assert "API_SERVER_KEY" not in dotenv_values(home / ".env"), "Dashboard regenerated a PVC API key"
-print("Agent + dashboard persisted-home restart + reconciled gateway authentication OK")
+assert "API_SERVER_KEY" not in dotenv_values(home / ".env"), "Agent regenerated a PVC API key"
+print("Agent persisted-home restart + reconciled gateway authentication OK")
 '
     exit 0
   fi

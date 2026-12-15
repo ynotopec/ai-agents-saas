@@ -1,0 +1,9 @@
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: agents-saas-strip-app
+  namespace: demo1
+spec:
+  stripPrefix:
+    prefixes:
+      - /app

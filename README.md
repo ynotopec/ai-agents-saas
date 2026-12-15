@@ -9,7 +9,8 @@ Dashboard FastAPI pour gérer des instances Hermes sur Kubernetes. Crée, liste 
 ## Architecture
 
 - **Un Deployment par instance** nommé `agent-{hash8}-{subdomain}` (ex: `agent-9ae62006-vjourne-agent`).
-- **3 containers par pod** : hermes-agent (port 8642), hermes-dashboard (port 9119), hermes-webui (port 8787).
+- **Deux conteneurs permanents** par instance, `hermes-agent` (8642) et `hermes-webui` (8787). Le conteneur `hermes-dashboard` (9119) est retiré.
+- **WebUI** sur `/` et [WebApp native facultative sur `/app/`](docs/webapp.md), servie par la passerelle sur 9120 avec Traefik. La version Agent de septembre reste en mode WebUI seule.
 - **2 PVCs** : `{name}-data` (config, sessions), `{name}-workspace` (fichiers de travail).
 - **2 Secrets par instance** pour la configuration LLM et les identifiants WebUI/passerelle. Une ConfigMap réserve le sous-domaine.
 - **1 Ingress** par instance avec cert-manager TLS sur `*.ailab.infocepo.com`.
@@ -147,6 +148,7 @@ L'application se configure via des variables d'environnement :
 | `LLM_API_KEY` | (secret) | Clé API LLM |
 | `LLM_PROVIDER` | `infocepo-alias` | Nom du provider |
 | `LLM_MODEL` | `ai-thinking` | Modèle par défaut |
+| `HERMES_WEBAPP_ENABLED` | `false` | Activer /app/ pour les créations via API après validation du canari et installation du middleware Traefik |
 | `EXPOSE_GATEWAY_INGRESS` | `false` | Publier la passerelle API des nouvelles instances |
 | `WEB_EXTRACT_PROXY` | vide | Proxy filtrant obligatoire pour activer l’extraction |
 | `DEPLOY_TOKEN` | (secret) | Jeton des opérations administratives |

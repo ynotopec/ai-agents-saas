@@ -145,7 +145,7 @@ si nécessaire. Ce contrôle consomme des tokens et
 laisse une session canari pour inspection. Un 401, une erreur SSE ou une réponse
 absente fait échouer le contrôle ; il n’est jamais exécuté par les probes.
 Les tests Docker CI vérifient le PVC avec une ancienne clé, la nouvelle clé et
-le redémarrage de l’agent **et du dashboard**, partageant le même home,
+le redémarrage de l’agent sur le même volume,
 sans régénération de clé ; les vrais chats exigent la configuration
 LLM du canari cluster.
 
@@ -156,7 +156,10 @@ Quand le canary est validé :
 python3 scripts/repair-existing-hermes.py demo1 --apply
 ```
 
-La migration conserve les PVC, ressources, placement, sidecars et secrets.
+La migration retire le conteneur `hermes-dashboard` et conserve les PVC, les
+ressources des autres conteneurs, le placement, les autres sidecars et les secrets.
+Pour les instances avec [WebApp](webapp.md), cibler chaque Deployment avec
+`--deployment` et `--webapp` en utilisant sa release compatible.
 Elle retire les anciens overrides Python et le `password-seed`; si ce dernier
 contenait le seul mot de passe explicite, sa valeur/source est transmise au
 WebUI natif. Elle retire aussi `HERMES_GATEWAY_NO_SUPERVISE` et les arguments
@@ -164,8 +167,7 @@ WebUI natif. Elle retire aussi `HERMES_GATEWAY_NO_SUPERVISE` et les arguments
 
 Un init container retire la clé `API_SERVER_KEY` du `.env` hérité lorsque la
 clé explicite du conteneur existe. Cette même valeur ou référence Secret
-est transmise à l’agent, au dashboard et à la WebUI : les deux stage2 doivent
-éviter de générer une nouvelle clé dans le home partagé. Les autres
+est transmise à l’agent et à la WebUI. Les autres
 paramètres sont conservés ; une sauvegarde privée est créée dans le PVC sous
 `backups/runtime-repair/`. Le nettoyage est idempotent. Les fichiers invalides
 ou les liens symboliques font échouer la réparation sans réécriture.

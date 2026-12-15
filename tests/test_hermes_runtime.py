@@ -30,6 +30,7 @@ def existing(release):
     webui["volumeMounts"] = [m for m in webui["volumeMounts"] if m["name"] not in ("hermes-agent-src", "hermes-runtime")]
     webui["env"] += [{"name": "HERMES_NIX_BUILD", "value": "1"},
                      {"name": "PYTHONPATH", "value": "/old/source"}]
+    spec["containers"].append({"name": "hermes-dashboard", "env": []})
     spec["containers"].append({"name": "custom-sidecar", "image": "example:test"})
     spec["nodeSelector"] = {"kubernetes.io/arch": "arm64"}
     return deployment
@@ -218,7 +219,7 @@ def test_pvc_reconciliation_rejects_invalid_or_symlink_env(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('key_source', ['literal', 'inherited-secret', 'new-secret'])
-def test_shared_home_writers_receive_same_gateway_key(existing, key_source):
+def test_dashboard_removed_and_gateway_key_preserved(existing, key_source):
     spec = existing['spec']['template']['spec']
     agent = next(c for c in spec['containers'] if c['name'] == 'hermes-agent')
     dashboard = next(c for c in spec['containers'] if c['name'] == 'hermes-dashboard')
@@ -230,8 +231,8 @@ def test_shared_home_writers_receive_same_gateway_key(existing, key_source):
     fixed = runtime.repair_pod_spec(spec, 'test', gateway_secret='new-key' if key_source == 'new-secret' else None)
     containers = {c['name']: c for c in fixed['containers']}
     expected = {'name': 'API_SERVER_KEY', 'valueFrom': {'secretKeyRef': {'name': 'new-key', 'key': 'API_SERVER_KEY'}}} if key_source == 'new-secret' else key
-    for name in ('hermes-agent', 'hermes-dashboard'):
-        assert [e for e in containers[name]['env'] if e['name'] == 'API_SERVER_KEY'] == [expected]
+    assert 'hermes-dashboard' not in containers
+    assert [e for e in containers['hermes-agent']['env'] if e['name'] == 'API_SERVER_KEY'] == [expected]
     assert next(e for e in containers['hermes-webui']['env'] if e['name'] == 'HERMES_WEBUI_GATEWAY_API_KEY') == dict(expected, name='HERMES_WEBUI_GATEWAY_API_KEY')
     assert runtime.repair_pod_spec(fixed, 'test') == fixed
     assert dashboard['env'][-1]['value'] == 'duplicate-dashboard-key'
@@ -240,8 +241,146 @@ def test_shared_home_writers_receive_same_gateway_key(existing, key_source):
 def test_new_deployment_provisions_shared_key_and_webui_password(release):
     obj = runtime.render_deployment('new-agent', 'demo1', 'new', 'hash', secret_name='runtime-secret')
     containers = {c['name']: c for c in obj['items'][0]['spec']['template']['spec']['containers']}
-    for name in ('hermes-agent', 'hermes-dashboard'):
-        key = next(e for e in containers[name]['env'] if e['name'] == 'API_SERVER_KEY')
-        assert key['valueFrom']['secretKeyRef'] == {'name': 'runtime-secret', 'key': 'API_SERVER_KEY'}
+    assert set(containers) == {'hermes-agent', 'hermes-webui'}
+    key = next(e for e in containers['hermes-agent']['env'] if e['name'] == 'API_SERVER_KEY')
+    assert key['valueFrom']['secretKeyRef'] == {'name': 'runtime-secret', 'key': 'API_SERVER_KEY'}
     password = next(e for e in containers['hermes-webui']['env'] if e['name'] == 'HERMES_WEBUI_PASSWORD')
     assert password['valueFrom']['secretKeyRef'] == {'name': 'runtime-secret', 'key': 'password'}
+
+
+def candidate_release(release):
+    record = json.loads(release.read_text())
+    record['agent']['image'] = 'nousresearch/hermes-agent@sha256:' + 'b' * 64
+    release.write_text(json.dumps(record))
+
+
+def test_webapp_requires_new_image_before_reservation(release, monkeypatch):
+    import app
+    monkeypatch.setenv("HERMES_WEBAPP_ENABLED", "true")
+    with patch("app.k8s_post") as create:
+        result = app.deploy_instance("example", "chosen-password", "chosen-password")
+        assert "no Webapp" in result["error"]
+        create.assert_not_called()
+
+
+def test_webapp_routes_and_rotation(release, monkeypatch):
+    import app
+    candidate_release(release)
+    monkeypatch.setenv("HERMES_WEBAPP_ENABLED", "true")
+    monkeypatch.delenv("EXPOSE_GATEWAY_INGRESS", raising=False)
+    created = []
+    monkeypatch.setattr(app, "k8s_get", lambda *a, **k: {"items": []})
+    monkeypatch.setattr(app, "k8s_post", lambda kind, obj: created.append(obj))
+    result = app.deploy_instance("example", "chosen-password", "chosen-password")
+    assert result["webapp_url"] == "https://example.ailab.infocepo.com/app/"
+    root, web = [obj for obj in created if obj["kind"] == "Ingress"]
+    assert root["spec"]["tls"] == web["spec"]["tls"]
+    assert root["spec"]["rules"][0]["http"]["paths"][0]["path"] == "/"
+    route = web["spec"]["rules"][0]["http"]["paths"][0]
+    assert (route["path"], route["pathType"]) == ("/app", "Prefix")
+    assert route["backend"]["service"]["port"]["number"] == 9120
+    assert "demo1-agents-saas-strip-app@kubernetescrd" in web["metadata"]["annotations"].values()
+    deployment = next(obj for obj in created if obj["kind"] == "Deployment")
+    template = deployment["spec"]["template"]
+    assert "hermes-webapp" not in deployment["spec"]["selector"]["matchLabels"]
+    assert created[-2]["spec"]["selector"] == template["metadata"]["labels"]
+    config = json.loads(template["metadata"]["annotations"][runtime.WEBAPP_ANNOTATION])
+    assert config["webapp"]["public_url"] == result["webapp_url"].rstrip("/")
+    assert "chosen-password" not in json.dumps(deployment)
+    assert "chosen-password" not in json.dumps(result)
+    monkeypatch.setattr(app, "k8s_get", lambda *a, **k: {"items": [deployment]})
+    with patch("app.k8s_patch") as update:
+        assert app.change_password("example", "rotated-password")["success"]
+        spec = update.call_args.args[2]["spec"]["template"]["spec"]
+        refs = [e["valueFrom"]["secretKeyRef"]["name"] for c in spec["containers"]
+                for e in c["env"] if e["name"] in ("HERMES_WEBUI_PASSWORD", runtime.WEBAPP_PASSWORD)]
+        assert refs == [created[-1]["metadata"]["name"]] * 2
+
+
+def test_webapp_migration(existing, release):
+    module = load_script("repair-existing-hermes")
+    candidate_release(release)
+    template = module.plan(existing, webapp=True)["spec"]["template"]
+    assert {c["name"] for c in template["spec"]["containers"]} == {
+        "hermes-agent", "hermes-webui", "custom-sidecar"}
+    migrated = copy.deepcopy(existing)
+    migrated["spec"]["template"] = template
+    assert module.plan(migrated, webapp=True)["spec"]["template"] == template
+    with pytest.raises(ValueError, match="already serves"):
+        module.plan(migrated)
+    webui = next(c for c in existing["spec"]["template"]["spec"]["containers"] if c["name"] == "hermes-webui")
+    webui["env"] = [e for e in webui["env"] if e["name"] != "HERMES_WEBUI_PASSWORD"]
+    with pytest.raises(ValueError, match="password Secret"):
+        module.plan(existing, webapp=True)
+
+
+@pytest.mark.parametrize("status,path,ok", [(401, "/app/login?next=x", True),
+                                             (401, "/login", False), (200, "/app/login", False)])
+def test_webapp_probe(status, path, ok):
+    with patch("pathlib.Path.is_file", return_value=True), patch("socket.create_connection"), \
+            patch("http.client.HTTPConnection") as client:
+        response = client.return_value.getresponse.return_value
+        response.status = status
+        response.read.return_value = json.dumps({"login_url": path})
+        if ok:
+            exec(runtime.WEBAPP_PROBE, {})
+        else:
+            with pytest.raises(SystemExit):
+                exec(runtime.WEBAPP_PROBE, {})
+
+
+def test_webapp_candidate_uses_registry_metadata(release):
+    module = load_script("webapp-candidate")
+    with patch("urllib.request.urlopen") as get:
+        with pytest.raises(ValueError):
+            module.candidate("latest")
+        get.assert_not_called()
+        info = {"name": "v2026.11.30", "digest": "sha256:" + "b" * 64,
+                "last_updated": "2026-11-30T12:00:00Z",
+                "images": [{"os": "linux", "architecture": arch} for arch in ("amd64", "arm64")]}
+        get.return_value.__enter__.return_value.read.return_value = json.dumps(info)
+        assert module.candidate(info["name"])["agent"]["image"].endswith(info["digest"])
+        info["images"].pop()
+        get.return_value.__enter__.return_value.read.return_value = json.dumps(info)
+        with pytest.raises(ValueError, match="amd64"):
+            module.candidate(info["name"])
+
+
+@pytest.mark.parametrize("apply,failed", [(False, False), (True, False), (True, True)])
+def test_webapp_route_publication_after_rollout(existing, release, monkeypatch, tmp_path, apply, failed):
+    candidate_release(release)
+    module = load_script("repair-existing-hermes")
+    events = []
+
+    def run(command, **kwargs):
+        op = command[3]
+        if op == "get" and command[4] == "deployment":
+            data = {"items": [existing]} if "-l" in command else existing
+            return subprocess.CompletedProcess(command, 0, json.dumps(data))
+        if op == "apply":
+            resources = json.loads(kwargs["input"])["items"]
+            assert [r["kind"] for r in resources] == ["Service", "Ingress"]
+            events.append("check" if "--dry-run=server" in command else "publish")
+        if op == "patch":
+            events.append("patch")
+            if "rollback.json" in command[-1]:
+                restored = json.loads(pathlib.Path(command[-1]).read_text())["spec"]["template"]
+                assert restored["metadata"]["labels"]["hermes-webapp"] is None
+                assert restored["metadata"]["annotations"][runtime.WEBAPP_ANNOTATION] is None
+        if op == "rollout":
+            events.append("rollout")
+            if failed:
+                raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0, "")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    args = ["demo1", "--deployment", "agent-test", "--webapp", "--backup-dir", str(tmp_path / "backup")]
+    if apply:
+        args.append("--apply")
+    if failed:
+        with pytest.raises(subprocess.CalledProcessError):
+            module.main(args)
+        assert events == ["check", "patch", "rollout", "patch"]
+    else:
+        module.main(args)
+        assert events == (["check", "patch", "rollout", "publish"] if apply else ["check"])

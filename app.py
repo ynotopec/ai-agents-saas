@@ -13,7 +13,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, SecretStr
-from hermes_runtime import render_deployment, runtime_settings
+from hermes_runtime import (WEBAPP_PASSWORD, check_webapp_image, enable_webapp,
+                            render_deployment, runtime_settings, webapp_routes)
 
 class DeployRequest(BaseModel):
     subdomain: str
@@ -229,7 +230,12 @@ def deploy_instance(subdomain: str, password: str | None = None,
     domain = f"{subdomain}.ailab.infocepo.com"
 
     try:
-        runtime_settings()
+        images = runtime_settings()
+        webapp = os.environ.get("HERMES_WEBAPP_ENABLED", "").lower() == "true"
+        if webapp:
+            check_webapp_image(images[0])
+            if password.strip() != password:
+                raise HTTPException(status_code=400, detail="Retirez les espaces en début et fin du mot de passe WebApp")
         if len(subdomain) > 44 or subdomain.endswith("-api") or subdomain == "agents-saas":
             raise HTTPException(status_code=400, detail="Reserved or oversized subdomain")
         # Older instances predate reservations, including scaled-to-zero deployments.
@@ -270,10 +276,12 @@ def deploy_instance(subdomain: str, password: str | None = None,
         })
 
         deployment_body = render_deployment(
-            name, NAMESPACE, subdomain, hash8, secret_name=f"{name}-runtime-secrets",
+            name, NAMESPACE, subdomain, hash8, images=images, secret_name=f"{name}-runtime-secrets",
             llm_env={"LLM_BASE_URL": LLM_BASE_URL,
                      "LLM_PROVIDER": LLM_PROVIDER, "LLM_MODEL": LLM_MODEL},
         )["items"][0]
+        if webapp:
+            enable_webapp(deployment_body["spec"]["template"], domain)
         k8s_post("deployments", deployment_body)
 
         k8s_post("services", {
@@ -315,8 +323,14 @@ def deploy_instance(subdomain: str, password: str | None = None,
             }
         })
 
-        return {"success": True, "name": name, "subdomain": subdomain, "hash": hash8,
-                "url": f"https://{subdomain}.ailab.infocepo.com"}
+        result = {"success": True, "name": name, "subdomain": subdomain, "hash": hash8,
+                  "url": f"https://{domain}"}
+        if webapp:
+            service, ingress = webapp_routes(deployment_body, domain)
+            k8s_post("services", service)
+            k8s_post("ingresses", ingress)
+            result["webapp_url"] = f"https://{domain}/app/"
+        return result
     except HTTPException:
         raise
     except Exception as e:
@@ -362,6 +376,10 @@ def change_password(subdomain: str, new_password: str) -> dict:
     webui = next((c for c in containers if c.get("name") == "hermes-webui"), None)
     if webui is None:
         raise HTTPException(status_code=502, detail="Cannot find WebUI deployment")
+    app_passwords = [e for c in containers if c["name"] == "hermes-agent"
+                     for e in c.get("env", []) if e["name"] == WEBAPP_PASSWORD]
+    if app_passwords and new_password.strip() != new_password:
+        raise HTTPException(status_code=400, detail="WebApp requires a password without surrounding whitespace")
     secret_name = f"{deployment_name}-password-{secrets.token_hex(4)}"
     k8s_post("secrets", {
         "apiVersion": "v1", "kind": "Secret",
@@ -371,6 +389,9 @@ def change_password(subdomain: str, new_password: str) -> dict:
     webui["env"] = [e for e in webui.get("env", []) if e["name"] != "HERMES_WEBUI_PASSWORD"] + [
         {"name": "HERMES_WEBUI_PASSWORD", "valueFrom":
          {"secretKeyRef": {"name": secret_name, "key": "password"}}}]
+    for item in app_passwords:
+        item.clear()
+        item.update(name=WEBAPP_PASSWORD, valueFrom={"secretKeyRef": {"name": secret_name, "key": "password"}})
     rollout_body = {"spec": {"template": {"spec": {"containers": containers},
                     "metadata": {"annotations": {"password-changed-at": datetime.now().isoformat()}}}}}
     version = deployment.get("metadata", {}).get("resourceVersion")
@@ -582,7 +603,15 @@ CONTENT = """<!DOCTYPE html>
 
                 if (resp.status === 200) {
                     if (data.success) {
-                        result.innerHTML = '<div class="result success">✅ Déployé !<br><a href="' + data.url + '" target="_blank">' + data.url + '</a></div>';
+                        result.innerHTML = '<div class="result success">Démarrage en cours…<br><a href="' + data.url + '" target="_blank">' + data.url + '</a></div>';
+                        if (data.webapp_url) {
+                            const link = document.createElement('a');
+                            link.href = data.webapp_url;
+                            link.textContent = 'WebApp Hermes (identifiant admin)';
+                            link.target = '_blank';
+                            link.rel = 'noopener';
+                            result.firstElementChild.append(document.createElement('br'), link);
+                        }
                         document.getElementById('subdomain').value = '';
                         passwordInput.value = confirmationInput.value = '';
                         passwordInput.type = confirmationInput.type = 'password';
