@@ -73,6 +73,31 @@ le chargement des assets, les WebSockets, un chat et la déconnexion.
 Vérifier que les requêtes WebApp restent sous `/app/`. Tester aussi une
 rotation sur le canari et attendre la fin du redémarrage.
 
+## Variante pour une ancienne WebUI avec authentification locale
+
+Ne pas écraser le hash local. Après sauvegarde à froid, préparer le template avec
+`repair_pod_spec` et passer `separate_secret=` à `enable_webapp` (Secret dédié,
+clé `password`, utilisateur `admin`). Cette variante refuse une WebUI avec
+`HERMES_WEBUI_PASSWORD` déjà défini. La première rotation via le SaaS unifie
+les deux mots de passe. Ne pas utiliser la migration standard telle quelle sur
+ce montage : les anciens sélecteurs peuvent ne pas avoir `agent-hash`.
+
+Avec la WebUI 0.52.404 et la passerelle v1.0.2, conserver pour `init-agent-src`
+le digest du code Python de l'ancienne WebUI : avec les sources v1.0.2,
+`run_agent` échoue à importer `dotenv`. Le conteneur Agent et le reconciler
+utilisent le digest v1.0.2. Vérifier les extensions dans les deux runtimes : les
+plugins synchronisés par le nouvel Agent peuvent être trop récents pour la WebUI.
+Ne pas généraliser cette combinaison aux autres déploiements.
+
+Si la création des Middleware Traefik est interdite, `scripts/webapp-proxy.py`
+prend le Deployment activé en JSON sur stdin et le domaine en argument. La liste
+rendue contient le Service interne, un proxy nginx sans jeton de compte de
+service, son Service puis l'Ingress. Appliquer les trois premiers avant le
+dernier, vérifier la disponibilité et le 401 sous `/app/api/sessions` avant de
+publier. Le proxy doit être supprimé séparément lors d'un retour arrière.
+Conserver le Service interne pendant les redémarrages du proxy (résolution DNS
+au démarrage). Le mode standard avec middleware reste le défaut.
+
 ## Nouvelles créations via FastAPI
 
 Après validation du canari uniquement, conserver le manifeste candidat

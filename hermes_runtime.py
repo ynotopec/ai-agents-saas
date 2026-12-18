@@ -269,7 +269,7 @@ def check_webapp_image(image):
         raise ValueError("The September Agent image has no Webapp. Validate a compatible release first.")
 
 
-def enable_webapp(template, domain):
+def enable_webapp(template, domain, *, separate_secret=None):
     """Enable an authenticated Webapp on an already rendered PodTemplateSpec."""
     import json
     spec = template["spec"]
@@ -279,6 +279,10 @@ def enable_webapp(template, domain):
     webui = containers["hermes-webui"]
     password = next((e for e in webui["env"] if e["name"] == "HERMES_WEBUI_PASSWORD"), {})
     ref = password.get("valueFrom", {}).get("secretKeyRef", {})
+    if separate_secret:
+        if password:
+            raise ValueError('Separate credentials only for legacy WebUI with local authentication')
+        ref = {'name': separate_secret, 'key': 'password'}
     if not ref.get("name") or not ref.get("key") or ref.get("optional"):
         raise ValueError("Webapp requires a mandatory WebUI password Secret")
     if any(e["name"] == "HERMES_MANAGED_DIR" for e in agent["env"]) and (
