@@ -172,6 +172,11 @@ def list_instances():
             "url": f"https://{subdomain}.ailab.infocepo.com",
             "status": status
         }
+        if labels.get('hermes-webapp') == 'enabled' and any(
+            condition.get('type') == 'Ready' and condition.get('status') == 'True'
+            for condition in pod.get('status', {}).get('conditions', [])
+        ):
+            entry['webapp_url'] = entry['url'] + '/app/'
         # Prefer Running over any other phase
         if subdomain not in best or status == "Running":
             best[subdomain] = entry
@@ -500,58 +505,229 @@ CONTENT = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Agents SaaS Dashboard</title>
+    <title>Hermes · Console des agents</title>
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f5f5f5; color: #333; }
-        .container { max-width: 800px; margin: 0 auto; padding: 2rem; }
-        h1 { font-size: 2rem; margin-bottom: 1rem; color: #1a73e8; }
-        .card { background: white; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); padding: 2rem; margin-bottom: 1rem; }
-        .form-group { margin-bottom: 1rem; }
-        label { display: block; margin-bottom: 0.5rem; font-weight: 500; }
-        input[type="text"], input[type="password"] { width: 100%; padding: 0.75rem; border: 1px solid #ddd; border-radius: 4px; font-size: 1rem; }
-        .password-row { display: flex; gap: 0.5rem; }
-        .password-row input { flex: 1; min-width: 0; }
-        .password-row button { padding: 0.5rem 0.75rem; }
-        .hint { display: block; margin-top: 0.5rem; color: #555; }
-        input:focus { outline: none; border-color: #1a73e8; box-shadow: 0 0 0 2px rgba(26,115,232,0.2); }
-        button { background: #1a73e8; color: white; padding: 0.75rem 1.5rem; border: none; border-radius: 4px; font-size: 1rem; cursor: pointer; }
-        button:hover { background: #1557b0; }
-        button:disabled { background: #ccc; cursor: not-allowed; }
-        .result { margin-top: 1rem; padding: 1rem; border-radius: 4px; }
-        .success { background: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
-        .error { background: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
+        :root { --ink:#14273d; --soft:#53667a; --line:#d7dfe4; --teal:#08675f; --paper:#f6f7f5; }
+        * { box-sizing:border-box }
+        [hidden] { display:none !important }
+        body { margin:0; font:1rem/1.5 system-ui,sans-serif; color:var(--ink); background:var(--paper) }
+        h1,h2,p { margin:0 }
+        h1,h2,.brand { letter-spacing:-.045em; line-height:1.13 }
+        h1 { font-size:clamp(2rem,4vw,3.55rem); font-weight:620; max-width:9em }
+        h2 { font-size:1.8rem; font-weight:650 }
+        a { color:var(--teal); text-underline-offset:4px }
+        button,a,input { font:inherit; transition:background .18s, border-color .18s }
+        button,a { touch-action:manipulation }
+        button,.action { cursor:pointer; padding:0 18px; min-height:46px; border:1px solid transparent; border-radius:12px; background:var(--ink); color:white; display:inline-flex; align-items:center; justify-content:center; gap:10px; text-decoration:none; font-size:.91rem; font-weight:600 }
+        button:hover,.action:hover { background:#294967 }
+        button:disabled { opacity:.65; cursor:wait }
+        :focus-visible { outline:3px solid #ca551f; outline-offset:3px }
+        .wrap { width:min(1136px,92%); margin:auto }
+        header,.brand,nav,.row,.tools,.filters,li,.identity { display:flex; align-items:center; gap:12px }
+        header,li,.tools { justify-content:space-between }
+        header { padding:24px 0; border-bottom:1px solid var(--line) }
+        .brand { font-size:1.45rem; font-weight:730; text-decoration:none; color:inherit; gap:9px }
+        .brand span { color:var(--soft); font-weight:450 }
+        nav a,nav button,.quiet { border:1px solid var(--line); background:white; color:var(--ink); font-size:.875rem; font-weight:600; text-decoration:none; padding:0 16px; border-radius:12px; min-height:42px; display:inline-flex; align-items:center; gap:10px }
+        nav a:hover,nav button:hover,.quiet:hover,.eye:hover,.filters button:hover { background:#e8eeed }
+        main { margin:clamp(26px,6vh,80px) 0; display:grid; grid-template-columns:1.05fr 1fr; background:white; border:1px solid #dee4e6; border-radius:28px; box-shadow:0 22px 65px -32px #22395738; overflow:hidden }
+        .scene { position:relative; isolation:isolate; display:flex; flex-direction:column; padding:clamp(32px,4vw,60px); min-height:610px; color:white; background:#0d243d }
+        .scene>svg { position:absolute; inset:auto 0 0; width:100%; height:100%; z-index:-1 }
+        .eyebrow { font-size:.73rem; font-weight:700; letter-spacing:.16em; text-transform:uppercase; display:flex; gap:10px; align-items:center; margin-bottom:22px; color:#ffe2bc }
+        .eyebrow::before { content:''; width:21px; height:2px; background:#ffb178 }
+        .panel { padding:clamp(30px,4vw,64px); align-self:center; min-width:0 }
+        .panel p,#feedback,small,.muted { color:var(--soft); font-size:.92rem }
+        .panel p { margin:10px 0 26px }
+        label { display:block; font-size:.88rem; font-weight:600; margin-bottom:7px }
+        input { border:1px solid #bdcbd3; border-radius:11px; color:inherit; background:white; min-width:0; width:100%; padding:0 14px; height:48px }
+        input::placeholder { color:#65778a }
+        input:focus { border-color:var(--teal) }
+        .form-group { margin:0 0 18px }
+        .password-row,.search { position:relative }
+        .password-row input { padding-right:52px }
+        .eye { position:absolute; right:3px; top:3px; background:transparent; color:var(--soft); min-height:42px; width:42px; padding:0; border-radius:8px }
+        .eye[aria-pressed=true] { background:#dcefea; color:var(--teal) }
+        small { font-size:.8rem; display:block; margin-top:5px; overflow-wrap:anywhere }
+        button[type=submit] { width:100%; min-height:51px; margin-top:8px; background:var(--teal); font-size:1rem }
+        button[type=submit]:hover { background:#064d46 }
+        .switch { display:block; text-align:center; font-size:.88rem; font-weight:550; margin-top:20px }
+        [role=alert]:not(:empty),#result:not(:empty) { background:#fff1e9; color:#902e16; border-radius:10px; padding:14px; margin-top:18px; overflow-wrap:anywhere; font-size:.9rem }
+        #result.success { background:#e6f5ee; color:#155f50 }
+        #result a { display:block; margin-top:5px }
+        .dashboard { display:block }
+        .dashboard .scene { min-height:0; padding:40px 5%; background:linear-gradient(90deg,#0d243d,#11304a); overflow:hidden }
+        .dashboard .scene>svg { width:55%; left:auto; mask-image:linear-gradient(90deg,transparent,#000 38%) }
+        .dashboard h1 { font-size:clamp(2rem,4vw,3rem) }
+        #inventory { padding:28px 5% }
+        .tools,.filters { flex-wrap:wrap }
+        .search { flex:1; min-width:min(100%,240px); max-width:440px }
+        .search svg { position:absolute; top:14px; left:14px; color:var(--soft) }
+        .search input { padding-left:44px }
+        .filters { gap:6px; margin:22px 0 }
+        .filters button { background:transparent; color:var(--soft); padding:0 14px; min-height:40px; border-radius:30px }
+        .filters button[aria-pressed=true] { color:white; background:var(--ink) }
+        ul { list-style:none; margin:12px 0 0; padding:0 }
+        li { border-top:1px solid var(--line); padding:19px 0; flex-wrap:wrap }
+        .identity { flex:1; min-width:min(290px,100%); overflow-wrap:anywhere }
+        .avatar { display:grid; place-items:center; color:var(--teal); background:#e4f2ee; border-radius:13px; width:44px; height:44px; font-size:.9rem; font-weight:700; flex:none }
+        li:nth-child(3n+2) .avatar { background:#ffefdb; color:#903f1e }
+        li:nth-child(3n) .avatar { background:#eaeafa; color:#454383 }
+        .status { font-size:.8rem; font-weight:600; margin-right:12px; color:#845118 }
+        .status::before { content:''; display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:7px; background:currentColor }
+        .Running { color:#087461 } .Failed { color:#b43220 }
+        @media(max-width:850px) {
+            main { grid-template-columns:1fr; margin:20px 0; border-radius:20px }
+            .scene,.dashboard .scene { min-height:205px; padding:28px; overflow:hidden }
+            .scene>svg,.dashboard .scene>svg { width:70%; left:auto; mask-image:linear-gradient(90deg,transparent,#000 45%) }
+            h1,.dashboard h1 { max-width:55%; font-size:clamp(1.7rem,5vw,2.4rem) }
+            .panel,#inventory { padding:28px 5% }
+            .eyebrow { margin-bottom:13px; font-size:.65rem }
+            header { padding:16px 0 }
+            .brand span { display:none }
+        }
+        @media(max-width:560px) {
+            .scene,.dashboard .scene { padding:22px; min-height:180px }
+            .brand { font-size:1.1rem; gap:5px }
+            nav { gap:6px } nav a,nav button { padding:0 9px; font-size:.8rem }
+            nav svg { display:none }
+            h2 { font-size:1.55rem }
+            .filters button { padding:0 9px; font-size:.81rem }
+            .identity { min-width:100% }
+            .tools>* { max-width:none; flex:auto }
+            .row { flex-wrap:wrap }
+        }
+        @media(min-width:561px) {
+            .dashboard .scene>svg { height:auto; bottom:50%; transform:translateY(35%) }
+        }
+        @media(min-width:561px) and (max-width:850px) {
+            .scene>svg { height:auto; bottom:50%; transform:translateY(35%) }
+        }
+        @media(max-width:410px) {
+            header:has(#exit:not([hidden])) .brand { font-size:0; gap:0 }
+            nav a,nav button { padding:0 7px; font-size:.77rem }
+        }
+        @media(prefers-reduced-motion:no-preference) {
+            .orbit { animation:drift 24s linear infinite }
+            @keyframes drift { to { stroke-dashoffset:-120 } }
+        }
+        @media(prefers-reduced-motion:reduce) { * { transition:none } }
     </style>
 </head>
 <body>
-    <div class="container">
-        <h1>🚀 Agents SaaS Dashboard</h1>
-        <div class="card">
-            <h2>Déployer une nouvelle instance</h2>
+<div class="wrap">
+    <header>
+        <a class="brand" href="#nouveau" aria-label="Hermes · Créer un agent">
+            <svg width="36" height="36" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="13" fill="#14273d"/><path fill="#ffbc80" d="M7 29 18 9h6L13 29zM18 29l8-15 6 15z"/></svg>
+            Hermes <span>/ Agents</span>
+        </a>
+        <nav aria-label="Espace personnel">
+            <a href="#connexion" id="access">Connexion</a>
+            <a href="#nouveau" id="create" hidden>Créer un agent</a>
+            <a href="#agents" id="manage" hidden>Mes agents</a>
+            <button id="exit" hidden>Déconnexion</button>
+        </nav>
+    </header>
+    <main>
+        <div class="scene">
+            <div class="eyebrow">Console Hermes</div>
+            <h1 tabindex="-1">Votre agent, à votre adresse.</h1>
+            <svg viewBox="0 0 560 640" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+                <defs>
+                    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#0d243d"/><stop offset=".4" stop-color="#164462"/><stop offset=".64" stop-color="#71999c"/><stop offset=".74" stop-color="#ffc795"/></linearGradient>
+                    <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#fff5c7"/><stop offset="1" stop-color="#ff8347"/></linearGradient>
+                    <radialGradient id="halo"><stop stop-color="#ffc07e" stop-opacity=".82"/><stop offset="1" stop-color="#ffbe76" stop-opacity="0"/></radialGradient>
+                    <linearGradient id="lake" x2="0" y2="1"><stop stop-color="#f3bb91"/><stop offset=".33" stop-color="#608f98"/><stop offset="1" stop-color="#173f57"/></linearGradient>
+                    <pattern id="stars" width="113" height="127" patternUnits="userSpaceOnUse"><circle cx="14" cy="12" r=".8" fill="white"/><circle cx="73" cy="89" r="1.2" fill="#ffe8be"/><circle cx="90" cy="30" r=".55" fill="white"/></pattern>
+                    <path id="pine" d="M0 0 -7 18 -4 17 -11 31 -6 29 -15 44 -2 41 -2 50 2 50 2 41 15 44 6 29 11 31 4 17 7 18Z"/>
+                </defs>
+                <rect width="560" height="640" fill="url(#sky)"/>
+                <rect width="560" height="420" fill="url(#stars)" opacity=".55"/>
+                <circle cx="355" cy="401" r="203" fill="url(#halo)"/>
+                <g stroke="#ffebc5" opacity=".6" fill="none">
+                    <circle cx="355" cy="401" r="116" stroke-width=".65"/>
+                    <circle class="orbit" cx="355" cy="401" r="152" stroke-dasharray="1 5"/>
+                    <ellipse cx="355" cy="401" rx="298" ry="74" transform="rotate(-22 355 401)" stroke-width=".8"/>
+                </g>
+                <circle cx="355" cy="401" r="86" fill="url(#sun)"/>
+                <g fill="#fff1cc"><circle cx="355" cy="285" r="5"/><circle cx="213" cy="347" r="3"/><path d="M487 183l2 11 10 2-10 2-2 11-2-11-10-2 10-2z"/></g>
+                <path fill="#b88372" d="M0 420l114-53 93 47 45-22 60 31 46-19 42 13 95-60 65-10v145H0z"/>
+                <path fill="#526d80" d="M0 365l61 14 66-39 43 23 25 27 58 21 41 31 21 8 103-24 47-42 61-19 34-28v155H0z"/>
+                <path fill="#29536b" d="M0 356l63 28 26-9 49 36 42 7 50 36 66 15 108-9 82-52 74-12v108H0z"/>
+                <path fill="url(#lake)" d="M0 468h560v172H0z"/>
+                <path fill="#ffda9d" d="M258 469h184l-103 6 77 3-112 4 81 4-75 3 48 3-90 3 100 3-45 3 29 4-62-3 15-2-86-3 66-9-33-4 45-5-27-4 65-4z"/>
+                <path stroke="#ffdebb" opacity=".75" d="M248 511h76m-57 8h26m-96 6h64m54-7h34m-128 22h54m-83 13h39m50-21h32"/>
+                <path fill="#17394f" d="M0 395q66 9 118 46l100 34 47 7H0zm560 12-55 19-64 39-66 16 185 5z"/>
+                <g fill="#102a42"><use href="#pine" transform="translate(50 408) scale(2)"/><use href="#pine" transform="translate(91 445)"/><use href="#pine" transform="translate(502 435) scale(1.5)"/>
+                <path d="M0 467l186 40-96 12 58 27 189 94H0zm560-13-61 36-121 17 65 7-103 20 220 65z"/></g>
+                <g fill="#091f34"><use href="#pine" transform="translate(43 433) scale(3)"/><use href="#pine" transform="translate(112 499) scale(2)"/><use href="#pine" transform="translate(478 472) scale(2.5)"/><use href="#pine" transform="translate(525 404) scale(4)"/><path d="M0 506q146 71 215 78l109 20 236-95v131H0z"/></g>
+            </svg>
+        </div>
+        <section class="panel" id="creation">
+            <h2>Créer un agent</h2>
+            <p>Choisissez son adresse et protégez son accès.</p>
             <form id="deploy-form">
                 <div class="form-group">
-                    <label for="subdomain">Sous-domaine :</label>
-                    <input type="text" id="subdomain" name="subdomain" placeholder="ex: mon-projet" required>
+                    <label for="subdomain">Sous-domaine</label>
+                    <input type="text" id="subdomain" name="subdomain" placeholder="mon-projet" required maxlength="63"
+                           pattern="[a-z0-9]+(-[a-z0-9]+)*" aria-describedby="address" autocapitalize="none" spellcheck="false">
+                    <small id="address">mon-projet.ailab.infocepo.com</small>
                 </div>
                 <div class="form-group">
-                    <label for="instance-password">Mot de passe de votre agent :</label>
+                    <label for="instance-password">Mot de passe</label>
                     <div class="password-row">
                         <input type="password" id="instance-password" autocomplete="new-password"
                                minlength="4" required aria-describedby="password-hint">
-                        <button type="button" id="toggle-password" aria-label="Afficher les mots de passe"
-                                aria-pressed="false">👁</button>
+                        <button type="button" id="toggle-password" class="eye" aria-label="Afficher les mots de passe"
+                                aria-pressed="false"><svg width="21" height="21" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
                     </div>
-                    <small class="hint" id="password-hint">Obligatoire (min. 4 caractères).</small>
+                    <small class="hint" id="password-hint">4 caractères minimum.</small>
                 </div>
                 <div class="form-group" id="password-confirmation-group">
-                    <label for="password-confirmation">Confirmer le mot de passe :</label>
+                    <label for="password-confirmation">Confirmer le mot de passe</label>
                     <input type="password" id="password-confirmation" autocomplete="new-password" minlength="4" required>
                 </div>
-                <button type="submit" id="deploy-btn">Déployer</button>
+                <button type="submit" id="deploy-btn">Déployer mon agent</button>
             </form>
-            <div id="result"></div>
-        </div>
-    </div>
+            <div id="result" role="status"></div>
+        </section>
+        <section class="panel" id="auth-panel" hidden>
+            <h2>Connexion</h2>
+            <p>Utilisez votre compte d’administration pour consulter les agents déployés.</p>
+            <form id="login">
+                <div class="form-group">
+                    <label for="username">Identifiant</label>
+                    <input id="username" autocomplete="username" value="admin" required>
+                </div>
+                <label for="secret">Mot de passe administrateur</label>
+                <div class="password-row">
+                    <input id="secret" type="password" autocomplete="current-password" required>
+                    <button class="eye" id="reveal" type="button" aria-label="Afficher le mot de passe" aria-pressed="false"><svg width="21" height="21" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+                </div>
+                <div id="login-error" role="alert"></div>
+                <button type="submit" id="submit-login">Se connecter</button>
+            </form>
+            <a class="switch" href="#nouveau">Créer un agent sans se connecter</a>
+        </section>
+        <section id="inventory" aria-label="Liste des agents" hidden>
+            <div class="tools">
+                <div class="search">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 7 7"/></svg>
+                    <input id="query" type="search" aria-label="Rechercher un agent" placeholder="Rechercher un agent…">
+                </div>
+                <button class="quiet" id="refresh">Actualiser</button>
+            </div>
+            <div class="filters" role="group" aria-label="Filtrer par état">
+                <button data-filter="all" aria-pressed="true">Tous</button>
+                <button data-filter="Running" aria-pressed="false">En cours</button>
+                <button data-filter="Pending" aria-pressed="false">En attente</button>
+                <button data-filter="other" aria-pressed="false">Autres</button>
+            </div>
+            <div id="refresh-error" role="alert"></div>
+            <div id="feedback" role="status"></div>
+            <ul id="agent-list"></ul>
+        </section>
+    </main>
+</div>
     <script>
         const passwordInput = document.getElementById('instance-password');
         const confirmationInput = document.getElementById('password-confirmation');
@@ -588,6 +764,8 @@ CONTENT = """<!DOCTYPE html>
                 password_confirmation: confirmationInput.value };
             const btn = document.getElementById('deploy-btn');
             const result = document.getElementById('result');
+            result.className = '';
+            result.textContent = '';
             btn.disabled = true;
             btn.textContent = 'Déploiement...';
             try {
@@ -596,42 +774,209 @@ CONTENT = """<!DOCTYPE html>
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
                 });
-                let data;
-                try { data = await resp.json(); } catch { data = { error: 'Bad response' }; }
-
-                const errorMsg = (data.error || data.detail || 'Erreur inconnue').toString();
-
-                if (resp.status === 200) {
-                    if (data.success) {
-                        result.innerHTML = '<div class="result success">Démarrage en cours…<br><a href="' + data.url + '" target="_blank">' + data.url + '</a></div>';
-                        if (data.webapp_url) {
-                            const link = document.createElement('a');
-                            link.href = data.webapp_url;
-                            link.textContent = 'WebApp Hermes (identifiant admin)';
-                            link.target = '_blank';
-                            link.rel = 'noopener';
-                            result.firstElementChild.append(document.createElement('br'), link);
-                        }
-                        document.getElementById('subdomain').value = '';
-                        passwordInput.value = confirmationInput.value = '';
-                        passwordInput.type = confirmationInput.type = 'password';
-                        passwordToggle.setAttribute('aria-pressed', 'false');
-                        passwordToggle.setAttribute('aria-label', 'Afficher les mots de passe');
-                    } else {
-                        result.textContent = "❌ " + errorMsg;
-                    }
-                } else {
-                    result.textContent = "❌ Erreur " + resp.status + " : " + errorMsg;
+                const data = await resp.json();
+                if (resp.status !== 200 || !data.success) {
+                    result.textContent = typeof data.detail === 'string' ? data.detail :
+                        'Déploiement impossible. Vérifiez les informations saisies.';
+                    return;
                 }
-            } catch (err) {
-                result.textContent = "❌ " + err.message;
+                document.getElementById('subdomain').value = '';
+                passwordInput.value = confirmationInput.value = '';
+                passwordInput.type = confirmationInput.type = 'password';
+                passwordToggle.setAttribute('aria-pressed', 'false');
+                passwordToggle.setAttribute('aria-label', 'Afficher les mots de passe');
+                result.className = 'success';
+                result.textContent = 'Démarrage en cours…';
+                addLinks(result, data, true);
+                document.dispatchEvent(new Event('deployed'));
+            } catch {
+                result.textContent = 'Impossible de confirmer le déploiement. Vérifiez votre connexion.';
             } finally {
                 btn.disabled = false;
-                btn.textContent = 'Déployer';
+                btn.textContent = 'Déployer mon agent';
             }
         }
 
+        function addLinks(container, agent, created = false) {
+            function link(url, label) {
+                const a = document.createElement('a');
+                a.href = url;
+                a.textContent = label;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                if (!created) {
+                    a.className = 'action';
+                    a.setAttribute('aria-label', label + ' · ' + agent.subdomain + ' (nouvel onglet)');
+                }
+                container.append(a);
+            }
+            if (!agent.url) return;
+            const base = new URL(agent.url);
+            if (base.protocol !== 'https:') return;
+            link(base.href, created ? base.hostname : 'Ouvrir ↗');
+            if (agent.webapp_url) {
+                const app = new URL(agent.webapp_url, base);
+                if (app.origin === base.origin && ['/app', '/app/'].includes(app.pathname)) {
+                    link(app.href, created ? 'WebApp Hermes (identifiant admin)' : 'WebApp ↗');
+                }
+            }
+        }
         document.getElementById('deploy-form').addEventListener('submit', deploy);
+    </script>
+    <script type="module">
+        const byId = id => document.getElementById(id);
+        const filters = document.querySelectorAll('[data-filter]');
+        const statuses = { Running:'En cours', Pending:'En attente', Failed:'Échec', Succeeded:'Terminé', Unknown:'Inconnu' };
+        let agents = [], filter = 'all', updated = '', auth = '', request;
+
+        function route() {
+            const login = !auth && ['#connexion','#agents'].includes(location.hash);
+            const dashboard = auth && location.hash !== '#nouveau';
+            byId('creation').hidden = !!(login || dashboard);
+            byId('auth-panel').hidden = !login;
+            byId('inventory').hidden = !dashboard;
+            byId('access').hidden = login || !!auth;
+            byId('exit').hidden = !auth;
+            byId('create').hidden = !dashboard;
+            byId('manage').hidden = !auth || !!dashboard;
+            document.querySelector('main').classList.toggle('dashboard', !!dashboard);
+            const heading = document.querySelector('h1');
+            heading.textContent = dashboard ? 'Mes agents' : login ? 'Espace admin.' : 'Votre agent, à votre adresse.';
+            document.title = (dashboard ? 'Mes agents' : login ? 'Connexion' : 'Créer un agent') + ' · Hermes';
+            if (!login) {
+                byId('secret').value = '';
+                byId('secret').type = 'password';
+                byId('reveal').setAttribute('aria-pressed','false');
+                byId('login-error').textContent = '';
+                if (!auth) request?.abort();
+            }
+            if (byId('creation').hidden && passwordInput.type === 'text') passwordToggle.click();
+        }
+        window.addEventListener('hashchange', () => {
+            route();
+            document.querySelector('h1').focus({preventScroll:true});
+        });
+        route();
+
+        function address() {
+            byId('address').textContent = (byId('subdomain').value || 'mon-projet') + '.ailab.infocepo.com';
+        }
+        byId('subdomain').addEventListener('input', address);
+        document.addEventListener('deployed', () => {
+            address();
+            if (auth) loadAgents(auth);
+        });
+        byId('reveal').onclick = () => {
+            const show = byId('secret').type === 'password';
+            byId('secret').type = show ? 'text' : 'password';
+            byId('reveal').setAttribute('aria-pressed', String(show));
+        };
+
+        function matches(agent, key) {
+            if (key === 'all') return true;
+            if (key === 'other') return !['Running','Pending'].includes(agent.status);
+            return agent.status === key;
+        }
+        function render() {
+            const query = byId('query').value.trim().toLowerCase();
+            const found = agents.filter(item => [item.subdomain,item.url,item.name].some(value =>
+                value?.toLowerCase().includes(query)));
+            filters.forEach(button => {
+                const key = button.dataset.filter;
+                button.setAttribute('aria-pressed', String(key === filter));
+                button.textContent = button.dataset.label + ' · ' + found.filter(item => matches(item,key)).length;
+            });
+            const visible = found.filter(item => matches(item, filter));
+            const count = visible.length;
+            byId('feedback').textContent = (!agents.length ? 'Aucun agent déployé.' : !count ?
+                'Aucun résultat. Modifiez la recherche ou le filtre.' : count + (count > 1 ? ' agents' : ' agent')) +
+                ' · Mise à jour à ' + updated;
+            byId('agent-list').replaceChildren(...visible.map(item => {
+                const li = document.createElement('li');
+                li.innerHTML = '<div class="identity"><span class="avatar" aria-hidden="true"></span>' +
+                    '<div><strong></strong><small></small></div></div><span class="status"></span><div class="row"></div>';
+                li.querySelector('.avatar').textContent = item.subdomain.slice(0,2).toUpperCase();
+                li.querySelector('strong').textContent = item.subdomain;
+                li.querySelector('small').textContent = item.url.replace('https://','');
+                const state = li.querySelector('.status');
+                state.textContent = statuses[item.status] || statuses.Unknown;
+                if (['Running','Failed'].includes(item.status)) state.classList.add(item.status);
+                addLinks(li.querySelector('.row'), item);
+                return li;
+            }));
+        }
+        filters.forEach(button => {
+            button.dataset.label = button.textContent;
+            button.onclick = () => { filter = button.dataset.filter; render(); };
+        });
+        byId('query').oninput = render;
+
+        function clearSession() {
+            request?.abort();
+            auth = '';
+            agents = [];
+            byId('query').value = '';
+            filter = 'all';
+            byId('agent-list').replaceChildren();
+            byId('feedback').textContent = '';
+            byId('refresh-error').textContent = '';
+            filters.forEach(button => { button.textContent = button.dataset.label; });
+            byId('result').textContent = '';
+            if (passwordInput.type === 'text') passwordToggle.click();
+            byId('deploy-form').reset();
+            validatePasswords();
+            address();
+            location.hash = 'connexion';
+            route();
+        }
+        byId('exit').onclick = clearSession;
+        byId('refresh').onclick = () => loadAgents(auth);
+        byId('login').onsubmit = event => {
+            event.preventDefault();
+            const credentials = byId('username').value + ':' + byId('secret').value;
+            loadAgents('Basic ' + btoa(Array.from(new TextEncoder().encode(credentials),
+                byte => String.fromCharCode(byte)).join('')));
+        };
+
+        // The API uses Basic authentication. Keep the header only in this page's memory.
+        async function loadAgents(header) {
+            request?.abort();
+            request = new AbortController();
+            const { signal } = request;
+            const login = !auth;
+            const button = byId(login ? 'submit-login' : 'refresh');
+            const error = byId(login ? 'login-error' : 'refresh-error');
+            error.textContent = '';
+            button.disabled = true;
+            button.textContent = login ? 'Connexion…' : 'Actualisation…';
+            try {
+                const api = new URL('/api/', location.origin);
+                const response = await fetch(new URL('instances', api), {
+                    headers: { Authorization: header }, credentials:'omit', cache:'no-store', redirect:'error', signal
+                });
+                if (response.status === 401) {
+                    if (!login) clearSession();
+                    byId('login-error').textContent = login ? 'Identifiant ou mot de passe incorrect.' : 'Veuillez vous reconnecter.';
+                    return;
+                }
+                if (!response.ok) throw new Error();
+                const data = await response.json();
+                if (signal.aborted) return;
+                agents = data.sort((a,b) => a.subdomain.localeCompare(b.subdomain,'fr'));
+                updated = new Date().toLocaleTimeString('fr-FR');
+                render();
+                auth = header;
+                if (login) {
+                    location.hash = 'agents';
+                    route();
+                }
+            } catch {
+                if (!signal.aborted) error.textContent = 'Impossible de charger les agents. Réessayez dans un instant.';
+            } finally {
+                button.disabled = false;
+                button.textContent = login ? 'Se connecter' : 'Actualiser';
+            }
+        }
     </script>
 </body>
 </html>"""
