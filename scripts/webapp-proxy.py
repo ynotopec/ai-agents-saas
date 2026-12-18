@@ -34,6 +34,16 @@ http {
     listen 8080;
     absolute_redirect off;
     location = /app { return 308 /app/$is_args$args; }
+    location /app/assets/ {
+      gzip on;
+      gzip_vary on;
+      gzip_min_length 1024;
+      gzip_types text/javascript application/javascript text/css image/svg+xml;
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-Prefix /app;
+      proxy_set_header X-Forwarded-Proto https;
+      proxy_pass http://UPSTREAM:9120/assets/;
+    }
     location /app/ {
       client_max_body_size 64m;
       proxy_pass http://UPSTREAM:9120/;
